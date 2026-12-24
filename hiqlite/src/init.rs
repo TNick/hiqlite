@@ -21,6 +21,7 @@ use crate::store::state_machine::memory::TypeConfigCache;
 use crate::store::state_machine::memory::state_machine::StateMachineMemory;
 
 use crate::http_client::build_http_client_with_root;
+use crate::startup_debug;
 #[cfg(any(feature = "cache", feature = "sqlite"))]
 use std::collections::BTreeMap;
 use std::env;
@@ -96,22 +97,43 @@ pub async fn init_pristine_node_1_db(
 ) -> Result<(), Error> {
     let node_id = node_config.node_id;
     if node_id == 1 {
+        startup_debug::stage("init.sqlite.pristine.entry", "node=1");
         let this_node = get_this_node(node_id, &node_config.nodes)?;
 
+        startup_debug::stage("init.sqlite.pristine.is_initialized.entry", "node=1");
         if is_initialized_timeout_sqlite(node_id, raft).await? {
+            startup_debug::stage(
+                "init.sqlite.pristine.is_initialized.exit",
+                "node=1 result=true",
+            );
             info!("node 1 raft is already initialized");
             return Ok(());
         }
+        startup_debug::stage(
+            "init.sqlite.pristine.is_initialized.exit",
+            "node=1 result=false",
+        );
 
+        startup_debug::stage("init.sqlite.pristine.discovery.entry", "node=1");
         if should_node_1_skip_init(&RaftType::Sqlite, &InitCheck::new(node_config)?).await? {
+            startup_debug::stage("init.sqlite.pristine.discovery.exit", "node=1 result=skip");
             info!("node 1 (DB) should skip its own init - found existing cluster on remotes");
             return Ok(());
         }
+        startup_debug::stage(
+            "init.sqlite.pristine.discovery.exit",
+            "node=1 result=initialize",
+        );
 
         info!("initializing pristine node 1 raft");
         let mut nodes_set = BTreeMap::new();
         nodes_set.insert(this_node.id, this_node);
+        startup_debug::stage("init.sqlite.pristine.raft_initialize.entry", "node=1");
         raft.initialize(nodes_set).await?;
+        startup_debug::stage(
+            "init.sqlite.pristine.raft_initialize.exit",
+            "node=1 result=ok",
+        );
     }
 
     Ok(())
@@ -523,7 +545,16 @@ pub async fn become_cluster_member(
     root_ca_pem: Option<&[u8]>,
     client_identity_pem: Option<&[u8]>,
 ) -> Result<(), Error> {
+    let raft_label = raft_type.as_str();
+    startup_debug::stage(
+        "init.member.is_initialized.entry",
+        format_args!("node={this_node} raft={raft_label}"),
+    );
     if helpers::is_raft_initialized(&state, raft_type).await? {
+        startup_debug::stage(
+            "init.member.is_initialized.exit",
+            format_args!("node={this_node} raft={raft_label} result=true"),
+        );
         info!(
             "Node {}: {} Raft is already initialized - skipping become_cluster_member()",
             state.id,
@@ -553,6 +584,10 @@ pub async fn become_cluster_member(
 
         return Ok(());
     }
+    startup_debug::stage(
+        "init.member.is_initialized.exit",
+        format_args!("node={this_node} raft={raft_label} result=false"),
+    );
 
     let client = build_http_client_with_root(tls_no_verify, root_ca_pem, client_identity_pem)?;
     let scheme = if tls { "https" } else { "http" };
@@ -562,12 +597,26 @@ pub async fn become_cluster_member(
     // already.
     // We will only get here, if a Raft membership state does not exist! Therefore, we want to
     // make sure we start clean again and that the remote cluster is clean as well.
-    if is_remote_cluster_member(&state, raft_type, &client, scheme, this_node, nodes).await {
+    startup_debug::stage(
+        "init.member.remote_check.entry",
+        format_args!("node={this_node} raft={raft_label}"),
+    );
+    let remote_member =
+        is_remote_cluster_member(&state, raft_type, &client, scheme, this_node, nodes).await;
+    startup_debug::stage(
+        "init.member.remote_check.exit",
+        format_args!("node={this_node} raft={raft_label} result={remote_member}"),
+    );
+    if remote_member {
         leave_remote_cluster(
             &state, raft_type, &client, scheme, this_node, nodes, 10, false,
         )
         .await?;
     }
+    startup_debug::stage(
+        "init.member.set_running",
+        format_args!("node={this_node} raft={raft_label}"),
+    );
     set_raft_running(&state, raft_type);
 
     let this_node = get_this_node(this_node, nodes)?;
@@ -582,6 +631,13 @@ pub async fn become_cluster_member(
         state.id,
         raft_type.as_str()
     );
+    startup_debug::stage(
+        "init.member.try_become.entry",
+        format_args!(
+            "node={} raft={} suffix=add_learner",
+            this_node.id, raft_label
+        ),
+    );
     let skip = try_become(
         &state,
         raft_type,
@@ -594,6 +650,13 @@ pub async fn become_cluster_member(
         true,
     )
     .await?;
+    startup_debug::stage(
+        "init.member.try_become.exit",
+        format_args!(
+            "node={} raft={} suffix=add_learner result={skip:?}",
+            this_node.id, raft_label
+        ),
+    );
     // TODO check if this is still possible with the addition of "leave before proceed"
     if skip == SkipBecome::Yes {
         info!(

@@ -3,6 +3,7 @@ use crate::app_state::{AppState, RaftType};
 use crate::network::{
     AppStateExt, Error, WireMembership, fmt_ok, fmt_ok_serde, get_payload, validate_secret,
 };
+use crate::startup_debug;
 use crate::{Node, NodeMarker, helpers};
 use axum::body;
 use axum::body::Body;
@@ -240,12 +241,29 @@ pub(crate) async fn get_membership(
     headers: HeaderMap,
     Path(raft_type): Path<RaftType>,
 ) -> Result<Response, Error> {
+    startup_debug::stage(
+        "handler.membership.entry",
+        format_args!("raft={}", raft_type.as_str()),
+    );
     validate_secret(&state, &headers)?;
+    startup_debug::stage(
+        "handler.membership.authenticated",
+        format_args!("raft={}", raft_type.as_str()),
+    );
 
     // A pristine node 1 decides whether to form a new cluster from this answer, so "not
     // initialized" must only be sent when it is true: an initialized node whose Raft has not
     // been started yet answers differently.
-    if !helpers::is_raft_initialized(&state, &raft_type).await? {
+    startup_debug::stage(
+        "handler.membership.is_initialized.entry",
+        format_args!("raft={}", raft_type.as_str()),
+    );
+    let initialized = helpers::is_raft_initialized(&state, &raft_type).await?;
+    startup_debug::stage(
+        "handler.membership.is_initialized.exit",
+        format_args!("raft={} result={initialized}", raft_type.as_str()),
+    );
+    if !initialized {
         return Err(Error::RaftNotInitialized);
     }
     if helpers::is_raft_stopped(&state, &raft_type) {
@@ -254,7 +272,15 @@ pub(crate) async fn get_membership(
         ));
     }
 
+    startup_debug::stage(
+        "handler.membership.view.entry",
+        format_args!("raft={}", raft_type.as_str()),
+    );
     let mut members = helpers::get_raft_view(&state, &raft_type)?.membership;
+    startup_debug::stage(
+        "handler.membership.view.exit",
+        format_args!("raft={}", raft_type.as_str()),
+    );
 
     // it is possible to end up in a race condition on rolling releases
     if members.nodes().count() == 0 {
@@ -268,7 +294,12 @@ pub(crate) async fn get_membership(
         ));
     }
 
-    fmt_ok_serde(&headers, members.membership())
+    let response = fmt_ok_serde(&headers, members.membership());
+    startup_debug::stage(
+        "handler.membership.exit",
+        format_args!("raft={} result=ok", raft_type.as_str()),
+    );
+    response
 }
 
 /// Changes specified learners to members, or remove members.
