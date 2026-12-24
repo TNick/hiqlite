@@ -341,11 +341,11 @@ async fn ask_peer_membership(client: &reqwest::Client, url: &str, secret_api: &s
             PeerAnswer::Unauthorized
         }
         Ok(err) => {
+            let error_label = membership_error_label(&err);
             debug_membership_probe(format_args!(
-                "url={url} status={status} classification=inconclusive error={}",
-                membership_error_label(&err)
+                "url={url} status={status} classification=inconclusive error={error_label}"
             ));
-            warn!("Membership check on {url} answered {status}: {err}");
+            warn!("Membership check on {url} answered {status}: error={error_label}");
             PeerAnswer::Inconclusive
         }
         Err(_) => {
