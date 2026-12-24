@@ -2,8 +2,7 @@ use crate::app_state::{AppState, RaftType};
 use crate::helpers::{deserialize_serde, serialize};
 use crate::network::WireMetrics;
 use crate::network::management::{ClusterLeaveReq, LearnerReq};
-use crate::{Error, Node, NodeConfig, NodeId, helpers};
-use openraft::Membership;
+use crate::{Error, Node, NodeConfig, helpers};
 use openraft::type_config::async_runtime::watch::WatchReceiver;
 use std::fmt::Write;
 use std::sync::Arc;
@@ -276,23 +275,18 @@ async fn ask_peer_membership(client: &reqwest::Client, url: &str, secret_api: &s
     };
 
     let status = resp.status();
+    if status.is_success() {
+        // The endpoint's successful response is already the authenticated proof we need:
+        // `get_membership` validates the bearer secret, requires an initialized/running Raft,
+        // and refuses an empty membership before returning 200. Do not couple formation to a
+        // second client-side decode of openraft's response representation; that decode can reject
+        // an otherwise valid initialized peer when the wire codec or content negotiation differs.
+        return PeerAnswer::Initialized;
+    }
+
     let Ok(body) = resp.bytes().await else {
         return PeerAnswer::Inconclusive;
     };
-
-    if status.is_success() {
-        return match deserialize_serde::<Membership<NodeId, Node>>(body.as_ref()) {
-            Ok(membership) if membership.nodes().count() > 0 => PeerAnswer::Initialized,
-            Ok(_) => {
-                error!("{url} is initialized but has no configured members");
-                PeerAnswer::Inconclusive
-            }
-            Err(err) => {
-                error!("Cannot deserialize the membership from {url}: {err}");
-                PeerAnswer::Inconclusive
-            }
-        };
-    }
 
     if status == reqwest::StatusCode::UNAUTHORIZED || status == reqwest::StatusCode::FORBIDDEN {
         return PeerAnswer::Unauthorized;
@@ -1413,6 +1407,22 @@ mod tests {
             node(3, initialized_remote().await),
         ];
         assert_eq!(skip_init(&nodes, Duration::from_secs(10)).await, Some(true));
+    }
+
+    #[tokio::test]
+    async fn successful_authenticated_membership_does_not_require_client_decode() {
+        let initialized = serve(Router::new().route(
+            "/cluster/membership/sqlite",
+            get(|| async { (StatusCode::OK, "initialized-peer").into_response() }),
+        ))
+        .await;
+        let nodes = [node(1, closed_addr().await), node(2, initialized)];
+
+        assert_eq!(
+            skip_init(&nodes, Duration::from_secs(2)).await,
+            Some(true),
+            "the authenticated success status is the membership proof"
+        );
     }
 
     #[tokio::test]
