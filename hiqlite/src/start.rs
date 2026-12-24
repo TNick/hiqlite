@@ -4,6 +4,7 @@ use crate::network::tcp_socket::{
     ConfiguredStreamAcceptor, configure_tcp_stream, create_listening_socket,
 };
 use crate::network::{api, management};
+use crate::startup_debug;
 use crate::{CacheVariants, Client, Error, NodeConfig, init, store};
 use axum::Router;
 use axum::routing::{get, post};
@@ -73,11 +74,41 @@ where
     let _do_reset_metadata =
         init::check_execute_reset(&node_config.data_dir, node_config.nodes.len()).await?;
     #[cfg(feature = "sqlite")]
-    let raft_db =
-        store::start_raft_db(&node_config, raft_config.clone(), _do_reset_metadata).await?;
+    let raft_db = {
+        startup_debug::stage(
+            "store.sqlite.entry",
+            format_args!("node={}", node_config.node_id),
+        );
+        let result =
+            store::start_raft_db(&node_config, raft_config.clone(), _do_reset_metadata).await;
+        startup_debug::stage(
+            "store.sqlite.exit",
+            format_args!(
+                "node={} result={}",
+                node_config.node_id,
+                if result.is_ok() { "ok" } else { "error" }
+            ),
+        );
+        result?
+    };
 
     #[cfg(feature = "cache")]
-    let raft_cache = store::start_raft_cache::<C>(&node_config, raft_config.clone()).await?;
+    let raft_cache = {
+        startup_debug::stage(
+            "store.cache.entry",
+            format_args!("node={}", node_config.node_id),
+        );
+        let result = store::start_raft_cache::<C>(&node_config, raft_config.clone()).await;
+        startup_debug::stage(
+            "store.cache.exit",
+            format_args!(
+                "node={} result={}",
+                node_config.node_id,
+                if result.is_ok() { "ok" } else { "error" }
+            ),
+        );
+        result?
+    };
 
     let (api_addr, rpc_addr) = {
         let node = node_config
@@ -209,6 +240,7 @@ where
         .with_state(state.clone());
 
     info!("rpc internal listening on {}", &rpc_addr);
+    startup_debug::stage("raft_rpc.bind.entry", format_args!("addr={rpc_addr}"));
 
     let shutdown = shutdown_signal(rx_shutdown.clone());
     if let Some(config) = &node_config.tls_raft {
@@ -219,6 +251,7 @@ where
                     format!("Cannot bind Raft listen address '{rpc_addr}': {err:?}").into(),
                 )
             })?;
+        startup_debug::stage("raft_rpc.bind.success", format_args!("addr={rpc_addr}"));
         let std_listener = listener
             .into_std()
             .expect("Converting a fresh, idle TCP listener to std should not fail");
@@ -255,6 +288,7 @@ where
                     format!("Cannot bind Raft listen address '{rpc_addr}': {err:?}").into(),
                 )
             })?;
+        startup_debug::stage("raft_rpc.bind.success", format_args!("addr={rpc_addr}"));
         task::spawn(Box::pin(async move {
             let _alive = raft_server_alive;
             axum::serve(
@@ -347,6 +381,7 @@ where
     dashboard::set_api_tls(node_config.tls_api.is_some());
 
     info!("api external listening on {api_addr}");
+    startup_debug::stage("api.bind.entry", format_args!("addr={api_addr}"));
     if let Some(config) = &node_config.tls_api {
         let listener = create_listening_socket(api_socket_addr)
             .await
@@ -355,6 +390,7 @@ where
                     format!("Cannot bind API listen address '{api_addr}': {err:?}").into(),
                 )
             })?;
+        startup_debug::stage("api.bind.success", format_args!("addr={api_addr}"));
         let std_listener = listener
             .into_std()
             .expect("Converting a fresh, idle TCP listener to std should not fail");
@@ -389,6 +425,7 @@ where
                     format!("Cannot bind API listen address '{api_addr}': {err:?}").into(),
                 )
             })?;
+        startup_debug::stage("api.bind.success", format_args!("addr={api_addr}"));
 
         task::spawn(Box::pin(async move {
             let _alive = api_server_alive;
@@ -423,7 +460,8 @@ where
         let client_identity_pem = client_identity_pem_api.clone();
 
         task::spawn(Box::pin(async move {
-            init::become_cluster_member(
+            startup_debug::stage("init.sqlite.entry", format_args!("node={node_id}"));
+            let result = init::become_cluster_member(
                 st,
                 &crate::app_state::RaftType::Sqlite,
                 node_id,
@@ -433,7 +471,15 @@ where
                 root_ca_pem.as_deref(),
                 client_identity_pem.as_deref(),
             )
-            .await
+            .await;
+            startup_debug::stage(
+                "init.sqlite.exit",
+                format_args!(
+                    "node={node_id} result={}",
+                    if result.is_ok() { "ok" } else { "error" }
+                ),
+            );
+            result
         }))
     };
 
@@ -446,7 +492,8 @@ where
         let client_identity_pem = client_identity_pem_api.clone();
 
         task::spawn(Box::pin(async move {
-            init::become_cluster_member(
+            startup_debug::stage("init.cache.entry", format_args!("node={node_id}"));
+            let result = init::become_cluster_member(
                 st,
                 &crate::app_state::RaftType::Cache,
                 node_id,
@@ -456,7 +503,15 @@ where
                 root_ca_pem.as_deref(),
                 client_identity_pem.as_deref(),
             )
-            .await
+            .await;
+            startup_debug::stage(
+                "init.cache.exit",
+                format_args!(
+                    "node={node_id} result={}",
+                    if result.is_ok() { "ok" } else { "error" }
+                ),
+            );
+            result
         }))
     };
 

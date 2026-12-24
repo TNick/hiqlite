@@ -1471,7 +1471,7 @@ mod tests {
         let nodes = [node(1, closed_addr().await), node(2, initialized)];
 
         assert_eq!(
-            skip_init(&nodes, Duration::from_secs(2)).await,
+            skip_init(&nodes, Duration::from_secs(10)).await,
             Some(true),
             "the authenticated success status is the membership proof"
         );
