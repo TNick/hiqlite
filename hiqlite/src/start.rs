@@ -397,6 +397,7 @@ where
 
         let config = config.server_config(&node_config.listen_addr_api).await;
         let handle = axum_server::Handle::<std::net::SocketAddr>::new();
+        let ready_handle = handle.clone();
         let h_shutdown = handle.clone();
         task::spawn(Box::pin(async move {
             let _alive = api_server_alive;
@@ -412,6 +413,7 @@ where
                 .await
                 .map_err(|err| error!("API server stopped: {err}"))
         }));
+        wait_for_api_server(&ready_handle).await?;
         let rx = rx_shutdown.clone();
         task::spawn(async move {
             shutdown_signal(rx).await;
@@ -437,7 +439,10 @@ where
             .await
             .map_err(|err| error!("API server stopped: {err}"))
         }));
+        task::yield_now().await;
     }
+
+    startup_debug::stage("api.serve.ready", format_args!("addr={api_addr}"));
 
     #[cfg(any(feature = "cache", feature = "sqlite"))]
     let root_ca_pem_api = node_config
@@ -559,6 +564,16 @@ where
     Ok(client)
 }
 
+async fn wait_for_api_server(
+    handle: &axum_server::Handle<std::net::SocketAddr>,
+) -> Result<(), Error> {
+    handle
+        .listening()
+        .await
+        .map(|_| ())
+        .ok_or_else(|| Error::Config("API server failed to enter its accept loop".into()))
+}
+
 /// The port will be split off from the `node_addr`
 fn build_listen_addr(listen_addr: &str, node_addr: &str, tls: bool) -> String {
     let port = if let Some((_, port)) = node_addr.rsplit_once(':') {
@@ -575,4 +590,35 @@ async fn shutdown_signal(
     mut rx: tokio::sync::watch::Receiver<Option<crate::client::ShutdownResult>>,
 ) {
     let _ = rx.wait_for(Option::is_some).await;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::wait_for_api_server;
+    use axum::Router;
+    use std::net::SocketAddr;
+    use tokio::net::TcpListener;
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn api_server_readiness_barrier_completes_before_follow_on_startup() {
+        let listener = TcpListener::bind(SocketAddr::from(([127, 0, 0, 1], 0)))
+            .await
+            .expect("test API listener binds");
+        let std_listener = listener.into_std().expect("test listener converts");
+        let handle = axum_server::Handle::<SocketAddr>::new();
+        let ready_handle = handle.clone();
+
+        tokio::spawn(async move {
+            axum_server::from_tcp(std_listener)
+                .expect("test listener is nonblocking")
+                .handle(handle)
+                .serve(Router::new().into_make_service())
+                .await
+                .expect("test API server stays up");
+        });
+
+        wait_for_api_server(&ready_handle)
+            .await
+            .expect("readiness barrier observes the accept loop");
+    }
 }
