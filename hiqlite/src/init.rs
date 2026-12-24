@@ -218,6 +218,9 @@ enum PeerAnswer {
     /// The remote answered, but not with one of the above, e.g. a wrong secret or an initialized
     /// node whose Raft is not running yet. It proves nothing either way.
     Inconclusive,
+    /// The remote rejected the authenticated management request. This is not a transient
+    /// uninitialized peer and must not be hidden by trying another node.
+    Unauthorized,
 }
 
 /// The outcome of one round of asking every remote.
@@ -291,8 +294,13 @@ async fn ask_peer_membership(client: &reqwest::Client, url: &str, secret_api: &s
         };
     }
 
+    if status == reqwest::StatusCode::UNAUTHORIZED || status == reqwest::StatusCode::FORBIDDEN {
+        return PeerAnswer::Unauthorized;
+    }
+
     match serde_json::from_slice::<Error>(&body) {
         Ok(Error::RaftNotInitialized) => PeerAnswer::NotInitialized,
+        Ok(Error::Unauthorized(_)) => PeerAnswer::Unauthorized,
         Ok(err) => {
             warn!("Membership check on {url} answered {status}: {err}");
             PeerAnswer::Inconclusive
@@ -302,6 +310,53 @@ async fn ask_peer_membership(client: &reqwest::Client, url: &str, secret_api: &s
             PeerAnswer::Inconclusive
         }
     }
+}
+
+/// Return only peers that prove they already have an initialized Raft membership.
+///
+/// A pristine peer is expected during concurrent or staggered startup: it cannot accept a join
+/// until it has joined the initialized cluster itself. It is therefore deliberately excluded from
+/// the POST candidates. Authentication failures are different: silently skipping one would hide a
+/// broken mTLS/API identity and could make formation appear to fail as a leader problem.
+async fn initialized_join_peers(
+    state: &Arc<AppState>,
+    raft_type: &RaftType,
+    client: &reqwest::Client,
+    scheme: &str,
+    this_node: u64,
+    nodes: &[Node],
+) -> Result<Vec<u64>, Error> {
+    let mut initialized = Vec::new();
+    for node in nodes {
+        if node.id == this_node {
+            continue;
+        }
+        let url = format!(
+            "{}://{}/cluster/membership/{}",
+            scheme,
+            node.addr_api,
+            raft_type.as_str()
+        );
+        match ask_peer_membership(client, &url, &state.secret_api).await {
+            PeerAnswer::Initialized => initialized.push(node.id),
+            PeerAnswer::NotInitialized => {
+                debug!(node = node.id, "join discovery skipped pristine peer");
+            }
+            PeerAnswer::Unreachable | PeerAnswer::Inconclusive => {
+                debug!(node = node.id, "join discovery found no usable membership");
+            }
+            PeerAnswer::Unauthorized => {
+                return Err(Error::Unauthorized(
+                    format!(
+                        "Peer {} rejected authenticated membership discovery",
+                        node.id
+                    )
+                    .into(),
+                ));
+            }
+        }
+    }
+    Ok(initialized)
 }
 
 /// Decides whether a node 1 without any Raft state must skip its own `initialize()`, because the
@@ -596,6 +651,7 @@ async fn try_become(
     let mut url = String::with_capacity(48);
     let mut rounds = 0;
     let mut last_refusal = String::from("no remote response");
+    let mut known_initialized = Vec::new();
     loop {
         // maybe we are initialized in the meantime
         if check_init && helpers::is_raft_initialized(state, raft_type).await? {
@@ -606,9 +662,40 @@ async fn try_become(
             return Ok(SkipBecome::Yes);
         }
 
+        // Only send a join request to a peer that has proved it already owns initialized
+        // membership. A pristine peer answers "Raft is not initialized" by design; treating that
+        // as a hard refusal creates a mutual deadlock when nodes 2 and 3 start together. The
+        // discovery request uses the same authenticated HTTP client, so an auth failure remains a
+        // hard error and no TLS or bearer check is bypassed.
+        let discovered_peers =
+            initialized_join_peers(state, raft_type, client, scheme, this_node, nodes).await?;
+        if !discovered_peers.is_empty() {
+            known_initialized = discovered_peers;
+        }
+        if known_initialized.is_empty() {
+            last_refusal = String::from("no authenticated initialized peer discovered");
+            time::sleep(Duration::from_millis(500)).await;
+            rounds += 1;
+            if rounds >= FORMATION_JOIN_MAX_ROUNDS {
+                let message = format!(
+                    "Raft {raft_type:?} formation failed after {rounds} rounds; last join refusal: {last_refusal}"
+                );
+                error!(node = this_node, raft = raft_type.as_str(), "{message}");
+                return Err(Error::Connect(message));
+            }
+            continue;
+        }
+
         for node in nodes {
             if node.id == this_node {
                 debug!("Skipping 'this' node");
+                continue;
+            }
+            if !known_initialized.contains(&node.id) {
+                debug!(
+                    node = node.id,
+                    "Skipping peer without initialized membership"
+                );
                 continue;
             }
 
@@ -1143,7 +1230,7 @@ fn log_no_membership_error() {
 #[cfg(test)]
 mod decide_tests {
     use super::{InitRound, PeerAnswer, decide_init_round};
-    use PeerAnswer::{Inconclusive, Initialized, NotInitialized, Unreachable};
+    use PeerAnswer::{Inconclusive, Initialized, NotInitialized, Unauthorized, Unreachable};
 
     #[test]
     fn any_initialized_remote_means_join() {
@@ -1196,6 +1283,18 @@ mod decide_tests {
         );
         assert_eq!(
             decide_init_round(&[Inconclusive, Unreachable]),
+            InitRound::Wait
+        );
+    }
+
+    #[test]
+    fn authentication_refusal_never_counts_as_pristine() {
+        assert_eq!(
+            decide_init_round(&[Unauthorized, NotInitialized]),
+            InitRound::Wait
+        );
+        assert_eq!(
+            decide_init_round(&[Unauthorized, Unauthorized]),
             InitRound::Wait
         );
     }
