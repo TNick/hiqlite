@@ -346,6 +346,27 @@ impl ServerTlsConfig {
         }
     }
 
+    /// Read the configured certificate chain and private key in the PEM layout expected by
+    /// reqwest's mTLS identity builder. Auto-generated certificates deliberately return `None`:
+    /// they are not used for authenticated API calls.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::Config`] when the configured certificate or key cannot be read.
+    pub fn client_identity_pem(&self) -> Result<Option<Vec<u8>>, Error> {
+        let ServerTlsConfig::Specific(certs) = self else {
+            return Ok(None);
+        };
+
+        let mut identity = std::fs::read(certs.cert.as_ref()).map_err(|e| {
+            Error::Config(format!("Cannot read TLS client certificate: {e}").into())
+        })?;
+        let key = std::fs::read(certs.key.as_ref())
+            .map_err(|e| Error::Config(format!("Cannot read TLS client key: {e}").into()))?;
+        identity.extend_from_slice(&key);
+        Ok(Some(identity))
+    }
+
     #[must_use]
     pub fn client_config(&self) -> Arc<ClientConfig> {
         match self {

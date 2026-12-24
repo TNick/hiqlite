@@ -24,6 +24,7 @@ impl Client {
         tls_config: Option<Arc<rustls::ClientConfig>>,
         tls_no_verify: bool,
         root_ca_pem: Option<Vec<u8>>,
+        client_identity_pem: Option<Vec<u8>>,
         #[cfg(feature = "sqlite")] tx_client_db: flume::Sender<ClientStreamReq>,
         #[cfg(feature = "sqlite")] rx_client_db: flume::Receiver<ClientStreamReq>,
         tx_shutdown: watch::Sender<Option<super::ShutdownResult>>,
@@ -68,6 +69,7 @@ impl Client {
             tls_config,
             tls_no_verify,
             root_ca_pem: root_ca_pem.map(Arc::new),
+            client_identity_pem: client_identity_pem.map(Arc::new),
             api_secret: None,
             request_id: AtomicUsize::new(0),
             tx_shutdown: Some(tx_shutdown),
@@ -276,6 +278,7 @@ impl Client {
             client: Some(build_http_client_with_root(
                 tls_no_verify,
                 root_ca_pem.as_deref(),
+                None,
             )?),
             #[cfg(feature = "cache")]
             tx_client_cache,
@@ -284,6 +287,7 @@ impl Client {
             tls_config,
             tls_no_verify,
             root_ca_pem: root_ca_pem.map(Arc::new),
+            client_identity_pem: None,
             api_secret: Some(api_secret),
             request_id: AtomicUsize::new(0),
             tx_shutdown: None,

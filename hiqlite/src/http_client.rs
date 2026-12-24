@@ -38,6 +38,7 @@ pub fn build_http_client(tls_no_verify: bool) -> reqwest::Client {
 pub fn build_http_client_with_root(
     tls_no_verify: bool,
     root_pem: Option<&[u8]>,
+    client_identity_pem: Option<&[u8]>,
 ) -> Result<reqwest::Client, Error> {
     #[allow(unused_mut)]
     let mut builder = reqwest::Client::builder()
@@ -90,7 +91,25 @@ pub fn build_http_client_with_root(
         }
     }
 
+    if let Some(identity_pem) = client_identity_pem {
+        let identity = reqwest::Identity::from_pem(identity_pem)
+            .map_err(|e| Error::Config(format!("Cannot parse TLS client identity: {e}").into()))?;
+        builder = builder.identity(identity);
+    }
+
     builder
         .build()
         .map_err(|e| Error::Config(format!("Cannot build HTTP client: {e}").into()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn malformed_client_identity_fails_closed() {
+        let err = build_http_client_with_root(false, None, Some(b"not-a-certificate-or-key"))
+            .expect_err("malformed client identity must be refused");
+        assert!(matches!(err, Error::Config(_)), "got {err:?}");
+    }
 }

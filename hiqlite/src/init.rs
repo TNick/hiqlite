@@ -104,7 +104,7 @@ pub async fn init_pristine_node_1_db(
             return Ok(());
         }
 
-        if should_node_1_skip_init(&RaftType::Sqlite, &InitCheck::new(node_config)).await? {
+        if should_node_1_skip_init(&RaftType::Sqlite, &InitCheck::new(node_config)?).await? {
             info!("node 1 (DB) should skip its own init - found existing cluster on remotes");
             return Ok(());
         }
@@ -134,7 +134,7 @@ pub async fn init_pristine_node_1_cache(
             return Ok(());
         }
 
-        if should_node_1_skip_init(&RaftType::Cache, &InitCheck::new(node_config)).await? {
+        if should_node_1_skip_init(&RaftType::Cache, &InitCheck::new(node_config)?).await? {
             info!("node 1 (cache) should skip its own init - found existing cluster on remotes");
             return Ok(());
         }
@@ -165,6 +165,10 @@ fn get_this_node(this_node: u64, nodes: &[Node]) -> Result<Node, Error> {
 /// which `/ready` reports a pristine node 1 as ready.
 const ALL_UNREACHABLE_ROUNDS: u32 = 10;
 
+/// Bound formation retries so a missing leader, bad identity, or refused join becomes a startup
+/// error with the last observed cause instead of an infinite silent loop.
+const FORMATION_JOIN_MAX_ROUNDS: u32 = 120;
+
 /// What [`should_node_1_skip_init`] needs from the [`NodeConfig`].
 pub(crate) struct InitCheck<'a> {
     pub nodes: &'a [Node],
@@ -175,12 +179,14 @@ pub(crate) struct InitCheck<'a> {
     pub require_peers: bool,
     /// Custom root CA PEM (if any), so membership HTTP calls verify against the same anchor.
     pub root_ca_pem: Option<&'a [u8]>,
+    /// Client certificate and key PEM for mTLS management calls.
+    pub client_identity_pem: Option<Vec<u8>>,
 }
 
 #[cfg(any(feature = "cache", feature = "sqlite"))]
 impl<'a> InitCheck<'a> {
-    fn new(node_config: &'a NodeConfig) -> Self {
-        Self {
+    fn new(node_config: &'a NodeConfig) -> Result<Self, Error> {
+        Ok(Self {
             nodes: &node_config.nodes,
             secret_api: &node_config.secret_api,
             tls: node_config.tls_api.is_some(),
@@ -190,7 +196,13 @@ impl<'a> InitCheck<'a> {
                 .is_some_and(|c| c.danger_tls_no_verify()),
             require_peers: node_config.init_require_peers,
             root_ca_pem: node_config.tls_api.as_ref().and_then(|c| c.root_ca_pem()),
-        }
+            client_identity_pem: node_config
+                .tls_api
+                .as_ref()
+                .map(|c| c.client_identity_pem())
+                .transpose()?
+                .flatten(),
+        })
     }
 }
 
@@ -317,12 +329,14 @@ async fn should_node_1_skip_init(
         tls_no_verify,
         require_peers,
         root_ca_pem,
+        ref client_identity_pem,
     } = *check;
     if nodes.len() < 2 {
         return Ok(false);
     }
 
-    let client = build_http_client_with_root(tls_no_verify, root_ca_pem)?;
+    let client =
+        build_http_client_with_root(tls_no_verify, root_ca_pem, client_identity_pem.as_deref())?;
     let scheme = if tls { "https" } else { "http" };
     let remotes = nodes
         .iter()
@@ -406,6 +420,7 @@ pub async fn become_cluster_member(
     tls: bool,
     tls_no_verify: bool,
     root_ca_pem: Option<&[u8]>,
+    client_identity_pem: Option<&[u8]>,
 ) -> Result<(), Error> {
     if helpers::is_raft_initialized(&state, raft_type).await? {
         info!(
@@ -438,7 +453,7 @@ pub async fn become_cluster_member(
         return Ok(());
     }
 
-    let client = build_http_client_with_root(tls_no_verify, root_ca_pem)?;
+    let client = build_http_client_with_root(tls_no_verify, root_ca_pem, client_identity_pem)?;
     let scheme = if tls { "https" } else { "http" };
 
     // It is possible that this node is un-initialized while still being a member on a remote
@@ -579,6 +594,8 @@ async fn try_become(
     check_init: bool,
 ) -> Result<SkipBecome, Error> {
     let mut url = String::with_capacity(48);
+    let mut rounds = 0;
+    let mut last_refusal = String::from("no remote response");
     loop {
         // maybe we are initialized in the meantime
         if check_init && helpers::is_raft_initialized(state, raft_type).await? {
@@ -624,6 +641,7 @@ async fn try_become(
                     let body = match resp.bytes().await {
                         Ok(body) => body,
                         Err(err) => {
+                            last_refusal = format!("node {} response body: {err}", node.id);
                             error!(
                                 "Cannot read response body from remote Node {}: {}",
                                 node.id, err
@@ -637,6 +655,11 @@ async fn try_become(
                     // non-JSON error body (e.g. an HTML 502) - log it and try the next node
                     // instead of aborting the whole join.
                     let Ok(err_body) = serde_json::from_slice::<Error>(&body) else {
+                        last_refusal = format!(
+                            "node {} non-JSON HTTP refusal: {}",
+                            node.id,
+                            String::from_utf8_lossy(&body)
+                        );
                         error!(
                             "Cannot deserialize JSON error from remote Node {} (is a load \
                              balancer or proxy in front of the API port?): {}",
@@ -690,6 +713,7 @@ async fn try_become(
                             return Ok(SkipBecome::Yes);
                         }
                     } else {
+                        last_refusal = format!("node {} refused join: {err_body}", node.id);
                         error!(
                             "Node {} become '{}' member on remote ({}): {}",
                             this_node,
@@ -702,11 +726,21 @@ async fn try_become(
                     time::sleep(Duration::from_millis(500)).await;
                 }
                 Err(err) => {
+                    last_refusal = format!("node {} transport error: {err}", node.id);
                     error!("Node connection error: {}", err);
 
                     time::sleep(Duration::from_millis(500)).await;
                 }
             }
+        }
+
+        rounds += 1;
+        if rounds >= FORMATION_JOIN_MAX_ROUNDS {
+            let message = format!(
+                "Raft {raft_type:?} formation failed after {rounds} rounds; last join refusal: {last_refusal}"
+            );
+            error!(node = this_node, raft = raft_type.as_str(), "{message}");
+            return Err(Error::Connect(message));
         }
     }
 }
@@ -1264,6 +1298,7 @@ mod tests {
             tls_no_verify: false,
             require_peers,
             root_ca_pem: None,
+            client_identity_pem: None,
         };
         time::timeout(within, should_node_1_skip_init(&RaftType::Sqlite, &check))
             .await

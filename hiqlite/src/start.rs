@@ -408,12 +408,19 @@ where
         .as_ref()
         .and_then(|c| c.root_ca_pem())
         .map(|p| p.to_vec());
+    let client_identity_pem_api = node_config
+        .tls_api
+        .as_ref()
+        .map(|c| c.client_identity_pem())
+        .transpose()?
+        .flatten();
     #[cfg(feature = "sqlite")]
     let member_db = {
         let st = state.clone();
         let nodes = node_config.nodes.clone();
         let node_id = node_config.node_id;
         let root_ca_pem = root_ca_pem_api.clone();
+        let client_identity_pem = client_identity_pem_api.clone();
 
         task::spawn(Box::pin(async move {
             init::become_cluster_member(
@@ -424,6 +431,7 @@ where
                 tls_api,
                 tls_no_verify_api,
                 root_ca_pem.as_deref(),
+                client_identity_pem.as_deref(),
             )
             .await
         }))
@@ -435,6 +443,7 @@ where
         let nodes = node_config.nodes.clone();
         let node_id = node_config.node_id;
         let root_ca_pem = root_ca_pem_api.clone();
+        let client_identity_pem = client_identity_pem_api.clone();
 
         task::spawn(Box::pin(async move {
             init::become_cluster_member(
@@ -445,6 +454,7 @@ where
                 tls_api,
                 tls_no_verify_api,
                 root_ca_pem.as_deref(),
+                client_identity_pem.as_deref(),
             )
             .await
         }))
@@ -468,6 +478,7 @@ where
         tls_api_client_config,
         tls_no_verify_api,
         root_ca_pem_api.clone(),
+        client_identity_pem_api,
         #[cfg(feature = "sqlite")]
         tx_client_stream,
         #[cfg(feature = "sqlite")]

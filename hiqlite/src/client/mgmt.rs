@@ -1090,6 +1090,10 @@ impl Client {
         let client = crate::http_client::build_http_client_with_root(
             self.inner.tls_no_verify,
             self.inner.root_ca_pem.as_ref().map(|v| v.as_slice()),
+            self.inner
+                .client_identity_pem
+                .as_ref()
+                .map(|v| v.as_slice()),
         )?;
         let res = client
             .get(url)
