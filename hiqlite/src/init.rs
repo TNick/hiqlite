@@ -24,7 +24,7 @@ use crate::http_client::build_http_client_with_root;
 #[cfg(any(feature = "cache", feature = "sqlite"))]
 use std::collections::BTreeMap;
 use std::env;
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicUsize, Ordering};
 #[cfg(any(feature = "cache", feature = "sqlite"))]
 use tracing::info;
 
@@ -265,10 +265,26 @@ fn decide_init_round(answers: &[PeerAnswer]) -> InitRound {
 }
 
 /// Asks one remote for its membership.
+const MEMBERSHIP_DEBUG_MAX: usize = 256;
+static MEMBERSHIP_DEBUG_COUNT: AtomicUsize = AtomicUsize::new(0);
+
+/// Emit bounded, secret-free discovery diagnostics when explicitly requested by the operator.
+/// This is intentionally stderr-based so a daemon process captures it even when its tracing
+/// filter excludes debug records. URLs contain only configured peer addresses; response bodies and
+/// bearer material are never printed.
+fn debug_membership_probe(message: impl std::fmt::Display) {
+    if std::env::var_os("HQL_DEBUG_MEMBERSHIP_DISCOVERY").is_some()
+        && MEMBERSHIP_DEBUG_COUNT.fetch_add(1, Ordering::Relaxed) < MEMBERSHIP_DEBUG_MAX
+    {
+        eprintln!("[hiqlite membership-discovery] {message}");
+    }
+}
+
 async fn ask_peer_membership(client: &reqwest::Client, url: &str, secret_api: &str) -> PeerAnswer {
     let resp = match client.get(url).bearer_auth(secret_api).send().await {
         Ok(resp) => resp,
         Err(err) => {
+            debug_membership_probe(format_args!("url={url} transport_error={err}"));
             debug!("Error sending membership request to {url}: {err}");
             return PeerAnswer::Unreachable;
         }
@@ -276,6 +292,9 @@ async fn ask_peer_membership(client: &reqwest::Client, url: &str, secret_api: &s
 
     let status = resp.status();
     if status.is_success() {
+        debug_membership_probe(format_args!(
+            "url={url} status={status} classification=initialized"
+        ));
         // The endpoint's successful response is already the authenticated proof we need:
         // `get_membership` validates the bearer secret, requires an initialized/running Raft,
         // and refuses an empty membership before returning 200. Do not couple formation to a
@@ -285,21 +304,43 @@ async fn ask_peer_membership(client: &reqwest::Client, url: &str, secret_api: &s
     }
 
     let Ok(body) = resp.bytes().await else {
+        debug_membership_probe(format_args!(
+            "url={url} status={status} body_error=read_failed"
+        ));
         return PeerAnswer::Inconclusive;
     };
 
     if status == reqwest::StatusCode::UNAUTHORIZED || status == reqwest::StatusCode::FORBIDDEN {
+        debug_membership_probe(format_args!(
+            "url={url} status={status} classification=unauthorized"
+        ));
         return PeerAnswer::Unauthorized;
     }
 
     match serde_json::from_slice::<Error>(&body) {
-        Ok(Error::RaftNotInitialized) => PeerAnswer::NotInitialized,
-        Ok(Error::Unauthorized(_)) => PeerAnswer::Unauthorized,
+        Ok(Error::RaftNotInitialized) => {
+            debug_membership_probe(format_args!(
+                "url={url} status={status} classification=not_initialized"
+            ));
+            PeerAnswer::NotInitialized
+        }
+        Ok(Error::Unauthorized(_)) => {
+            debug_membership_probe(format_args!(
+                "url={url} status={status} classification=unauthorized"
+            ));
+            PeerAnswer::Unauthorized
+        }
         Ok(err) => {
+            debug_membership_probe(format_args!(
+                "url={url} status={status} classification=inconclusive error={err:?}"
+            ));
             warn!("Membership check on {url} answered {status}: {err}");
             PeerAnswer::Inconclusive
         }
         Err(_) => {
+            debug_membership_probe(format_args!(
+                "url={url} status={status} classification=inconclusive body=unknown"
+            ));
             warn!("Membership check on {url} answered {status} with an unknown body");
             PeerAnswer::Inconclusive
         }
