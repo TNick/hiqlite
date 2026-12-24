@@ -280,6 +280,16 @@ fn debug_membership_probe(message: impl std::fmt::Display) {
     }
 }
 
+fn membership_error_label(error: &Error) -> &'static str {
+    match error {
+        Error::Config(_) => "config",
+        Error::RaftNotInitialized => "not_initialized",
+        Error::Unauthorized(_) => "unauthorized",
+        Error::Unavailable(_) => "unavailable",
+        _ => "other",
+    }
+}
+
 async fn ask_peer_membership(client: &reqwest::Client, url: &str, secret_api: &str) -> PeerAnswer {
     let resp = match client.get(url).bearer_auth(secret_api).send().await {
         Ok(resp) => resp,
@@ -332,7 +342,8 @@ async fn ask_peer_membership(client: &reqwest::Client, url: &str, secret_api: &s
         }
         Ok(err) => {
             debug_membership_probe(format_args!(
-                "url={url} status={status} classification=inconclusive error={err:?}"
+                "url={url} status={status} classification=inconclusive error={}",
+                membership_error_label(&err)
             ));
             warn!("Membership check on {url} answered {status}: {err}");
             PeerAnswer::Inconclusive
@@ -1464,6 +1475,14 @@ mod tests {
             Some(true),
             "the authenticated success status is the membership proof"
         );
+    }
+
+    #[test]
+    fn membership_debug_error_label_discards_peer_text() {
+        let err = Error::Config(
+            "peer-controlled text must never appear in bounded discovery diagnostics".into(),
+        );
+        assert_eq!(membership_error_label(&err), "config");
     }
 
     #[tokio::test]
