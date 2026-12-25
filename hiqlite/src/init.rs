@@ -566,7 +566,8 @@ pub async fn become_cluster_member(
         // Only makes sense for actual HA deployments.
         if nodes.len() > 1 {
             time::sleep(Duration::from_secs(1)).await;
-            let mut metrics = helpers::get_raft_view(&state, raft_type)?;
+            let mut metrics =
+                helpers::get_raft_view_off_runtime(state.clone(), raft_type.clone()).await?;
             info!("Waiting for Raft Leader");
             for _ in 0..5 {
                 // Make sure that this node is not the current leader,
@@ -578,7 +579,8 @@ pub async fn become_cluster_member(
                     break;
                 }
                 time::sleep(Duration::from_millis(1000)).await;
-                metrics = helpers::get_raft_view(&state, raft_type)?;
+                metrics =
+                    helpers::get_raft_view_off_runtime(state.clone(), raft_type.clone()).await?;
             }
         }
 
@@ -1546,6 +1548,18 @@ mod tests {
             "peer-controlled text must never appear in bounded discovery diagnostics".into(),
         );
         assert_eq!(membership_error_label(&err), "config");
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn blocking_metric_read_does_not_starve_membership_handler() {
+        let metric_read = tokio::spawn(crate::helpers::run_off_runtime(|| {
+            std::thread::sleep(Duration::from_millis(100));
+            Ok(())
+        }));
+        let handler = tokio::spawn(async { "membership-handler-ran" });
+
+        assert_eq!(handler.await.unwrap(), "membership-handler-ran");
+        metric_read.await.unwrap().unwrap();
     }
 
     #[tokio::test]

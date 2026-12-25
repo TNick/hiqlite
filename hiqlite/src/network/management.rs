@@ -276,7 +276,9 @@ pub(crate) async fn get_membership(
         "handler.membership.view.entry",
         format_args!("raft={}", raft_type.as_str()),
     );
-    let mut members = helpers::get_raft_view(&state, &raft_type)?.membership;
+    let mut members = helpers::get_raft_view_off_runtime(state.0.clone(), raft_type.clone())
+        .await?
+        .membership;
     startup_debug::stage(
         "handler.membership.view.exit",
         format_args!("raft={}", raft_type.as_str()),
@@ -285,7 +287,9 @@ pub(crate) async fn get_membership(
     // it is possible to end up in a race condition on rolling releases
     if members.nodes().count() == 0 {
         time::sleep(Duration::from_millis(1000)).await;
-        members = helpers::get_raft_view(&state, &raft_type)?.membership;
+        members = helpers::get_raft_view_off_runtime(state.0.clone(), raft_type.clone())
+            .await?
+            .membership;
         debug!("Membership after 1000ms timeout: {:?}", members);
 
         // if we still have no members, return an error
