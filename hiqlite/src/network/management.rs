@@ -62,7 +62,7 @@ pub(crate) async fn add_learner(
         addr_api,
     };
     info!("{:?} requests to be added as {:?} Learner", node, raft_type);
-    let lock = state.raft_lock.lock().await;
+    let lock = lock_raft(&state.0, raft_type.as_str(), "add_learner").await;
     // see `leave_cluster_exec`: the check in front of the lock can be stale
     are_we_leader(&state, &raft_type).await?;
     let nid = node.id;
@@ -115,7 +115,7 @@ pub(crate) async fn become_member(
     }
     are_we_leader(&state, &raft_type).await?;
 
-    let lock = state.raft_lock.lock().await;
+    let lock = lock_raft(&state.0, raft_type.as_str(), "become_member").await;
     // see `leave_cluster_exec`: the check in front of the lock can be stale
     are_we_leader(&state, &raft_type).await?;
     let payload = get_payload::<LearnerReq>(&headers, &body)?;
@@ -323,7 +323,7 @@ pub(crate) async fn post_membership(
 
     // Take the shared raft_lock like the other membership endpoints so this full-set change
     // cannot race with join/leave flows that poll for their commit.
-    let _lock = state.raft_lock.lock().await;
+    let _lock = lock_raft(&state.0, raft_type.as_str(), "post_membership").await;
     // see `leave_cluster_exec`: the check in front of the lock can be stale
     are_we_leader(&state, &raft_type).await?;
     let membership = helpers::get_raft_view(&state, &raft_type)?.membership;
@@ -400,7 +400,7 @@ pub async fn leave_cluster_exec(
         return Err(leader_self_demotion_refused(state.id));
     }
 
-    let lock = state.raft_lock.lock().await;
+    let lock = lock_raft(state, raft_type.as_str(), "leave_cluster").await;
     // The check in front of the lock can be stale: a concurrent change that held the lock may
     // have removed us from the voters, or moved the leadership, while we waited.
     are_we_leader(state, raft_type).await?;
@@ -870,7 +870,7 @@ pub(crate) async fn local_promote(
 ) -> Result<MembersState, Error> {
     require_we_lead_all_groups(state).await?;
 
-    let lock = state.raft_lock.lock().await;
+    let lock = lock_raft(state, "all", "local_promote").await;
     // see `leave_cluster_exec`: the check in front of the lock can be stale
     require_we_lead_all_groups(state).await?;
 
@@ -947,7 +947,7 @@ pub(crate) async fn local_demote(
         return Err(leader_self_demotion_refused(state.id));
     }
 
-    let lock = state.raft_lock.lock().await;
+    let lock = lock_raft(state, "all", "local_demote").await;
     // see `leave_cluster_exec`: the check in front of the lock can be stale
     require_we_lead_all_groups(state).await?;
 
@@ -1165,6 +1165,42 @@ pub(crate) async fn post_transfer_leader(
 /// `SECURITY_ANALYSIS_PLAN.md`, L4). 40 s exceeds the ~30 s HTTP client timeout, so API callers
 /// get their own timeout first; for shutdown paths it acts as a loud backstop.
 const MEMBERSHIP_COMMIT_TIMEOUT: Duration = Duration::from_secs(40);
+
+struct RaftLockGuard<'a> {
+    _guard: tokio::sync::MutexGuard<'a, ()>,
+    operation: &'static str,
+    raft: String,
+}
+
+impl Drop for RaftLockGuard<'_> {
+    fn drop(&mut self) {
+        startup_debug::stage(
+            "handler.raft_lock.release",
+            format_args!("op={} raft={}", self.operation, self.raft),
+        );
+    }
+}
+
+async fn lock_raft<'a>(
+    state: &'a Arc<AppState>,
+    raft: &str,
+    operation: &'static str,
+) -> RaftLockGuard<'a> {
+    startup_debug::stage(
+        "handler.raft_lock.acquire.entry",
+        format_args!("op={operation} raft={raft}"),
+    );
+    let guard = state.raft_lock.lock().await;
+    startup_debug::stage(
+        "handler.raft_lock.acquire.exit",
+        format_args!("op={operation} raft={raft}"),
+    );
+    RaftLockGuard {
+        _guard: guard,
+        operation,
+        raft: raft.to_owned(),
+    }
+}
 
 /// Poll metrics until `is_done` reports the membership change as committed.
 ///
