@@ -27,6 +27,99 @@ struct DebugAcceptor<A> {
     inner: A,
 }
 
+#[cfg(test)]
+mod loopback_tests {
+    use super::DebugAcceptor;
+    use crate::network::tcp_socket::ConfiguredStreamAcceptor;
+    use axum::Router;
+    use axum::routing::get;
+    use rustls::ClientConfig;
+    use rustls::pki_types::{CertificateDer, ServerName};
+    use std::sync::Arc;
+    use std::time::Duration;
+    use tokio::net::TcpStream;
+    use tokio::time::{sleep, timeout};
+    use tokio_rustls::TlsConnector;
+
+    fn connector(cert: CertificateDer<'static>) -> TlsConnector {
+        let mut roots = rustls::RootCertStore::empty();
+        roots.add(cert).expect("test certificate is a valid root");
+        let config =
+            ClientConfig::builder_with_provider(Arc::new(crate::tls::default_crypto_provider()))
+                .with_safe_default_protocol_versions()
+                .expect("test crypto provider supports default TLS versions")
+                .with_root_certificates(roots)
+                .with_no_client_auth();
+        TlsConnector::from(Arc::new(config))
+    }
+
+    #[tokio::test]
+    async fn held_tls_handshake_does_not_block_independent_accept() {
+        let certified = rcgen::generate_simple_self_signed(vec!["localhost".to_string()])
+            .expect("generate disposable test certificate");
+        let cert_der = CertificateDer::from(certified.cert.der().to_vec());
+        let client_connector = connector(cert_der.clone());
+        let server_config = axum_server::tls_rustls::RustlsConfig::from_pem(
+            certified.cert.pem().into_bytes(),
+            certified.signing_key.serialize_pem().into_bytes(),
+        )
+        .await
+        .expect("load disposable test certificate");
+
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let addr = listener.local_addr().unwrap();
+        let handle = axum_server::Handle::<std::net::SocketAddr>::new();
+        let server_handle = handle.clone();
+        let acceptor = axum_server::tls_rustls::RustlsAcceptor::new(server_config)
+            .acceptor(ConfiguredStreamAcceptor);
+        let server_task = tokio::spawn(async move {
+            axum_server::from_tcp(listener)
+                .expect("test listener is nonblocking")
+                .acceptor(DebugAcceptor { inner: acceptor })
+                .handle(server_handle)
+                .serve(
+                    Router::new()
+                        .route("/", get(|| async { "ok" }))
+                        .into_make_service(),
+                )
+                .await
+        });
+
+        // Connection A reaches TCP accept but deliberately sends no TLS bytes.
+        let held = TcpStream::connect(addr).await.unwrap();
+        sleep(Duration::from_millis(25)).await;
+
+        // Connection B reaches the OS listener independently. The bounded observation below
+        // records whether A's held handshake blocks B's accept/handshake path.
+        let second = TcpStream::connect(addr).await.unwrap();
+        let connector_b = client_connector.clone();
+        let mut second_handshake = tokio::spawn(async move {
+            connector_b
+                .connect(ServerName::try_from("localhost").unwrap(), second)
+                .await
+        });
+        let second = timeout(Duration::from_secs(1), &mut second_handshake)
+            .await
+            .expect("independent accept should complete while first handshake is held")
+            .expect("second handshake task should not panic")
+            .expect("second TLS handshake should succeed while first is held");
+        drop(second);
+
+        let first = timeout(
+            Duration::from_secs(1),
+            client_connector.connect(ServerName::try_from("localhost").unwrap(), held),
+        )
+        .await
+        .expect("first TLS handshake should complete")
+        .expect("first TLS handshake should succeed");
+        drop(first);
+
+        handle.graceful_shutdown(Some(Duration::from_secs(1)));
+        let _ = timeout(Duration::from_secs(2), server_task).await;
+    }
+}
+
 impl<A, I, S> axum_server::accept::Accept<I, S> for DebugAcceptor<A>
 where
     A: axum_server::accept::Accept<I, S> + Clone + Send + Sync + 'static,
