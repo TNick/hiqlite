@@ -42,6 +42,28 @@ pub(crate) fn accept_iteration(transport: &'static str) -> usize {
     ordinal
 }
 
+pub(crate) fn serve_outcome(succeeded: bool) -> &'static str {
+    if succeeded {
+        "graceful_shutdown"
+    } else {
+        "serve_error"
+    }
+}
+
+pub(crate) fn task_outcome(panicked: bool, cancelled: bool) -> &'static str {
+    if panicked {
+        "panic"
+    } else if cancelled {
+        "cancelled"
+    } else {
+        "aborted"
+    }
+}
+
+pub(crate) fn service_outcome(succeeded: bool) -> &'static str {
+    if succeeded { "ok" } else { "error" }
+}
+
 /// Emit bounded, secret-free startup stage diagnostics when explicitly enabled.
 /// Addresses and fixed stage/result labels are safe; configuration secrets and error text are
 /// deliberately excluded so this remains useful in daemon stderr receipts.
@@ -68,7 +90,7 @@ pub(crate) async fn dispatch(request: Request, next: Next) -> Response {
 mod tests {
     use super::{
         API_ACCEPT_ORDINAL, STARTUP_DEBUG_COUNT, STARTUP_DEBUG_MAX, accept_iteration, record,
-        should_emit,
+        serve_outcome, service_outcome, should_emit, task_outcome,
     };
 
     #[test]
@@ -111,5 +133,16 @@ mod tests {
         API_ACCEPT_ORDINAL.store(0, std::sync::atomic::Ordering::Relaxed);
         assert_eq!(accept_iteration("tls"), 1);
         assert_eq!(accept_iteration("tls"), 2);
+    }
+
+    #[test]
+    fn serve_task_and_service_outcomes_are_fixed() {
+        assert_eq!(serve_outcome(true), "graceful_shutdown");
+        assert_eq!(serve_outcome(false), "serve_error");
+        assert_eq!(task_outcome(true, false), "panic");
+        assert_eq!(task_outcome(false, true), "cancelled");
+        assert_eq!(task_outcome(false, false), "aborted");
+        assert_eq!(service_outcome(true), "ok");
+        assert_eq!(service_outcome(false), "error");
     }
 }

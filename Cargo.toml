@@ -127,6 +127,7 @@ tokio-rustls = { version = "0.26.4", default-features = false, features = [
 ] }
 toml = "1"
 tower = { version = "0.5", features = [] }
+tower-service = "0.3.3"
 tower-http = { version = "0.7", features = [
   "set-header",
   "sensitive-headers",

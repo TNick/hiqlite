@@ -20,11 +20,54 @@ use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 use tokio::sync::Mutex;
 use tokio::task;
+use tower_service::Service;
 use tracing::{debug, error, info};
 
 #[derive(Clone)]
 struct DebugAcceptor<A> {
     inner: A,
+}
+
+#[derive(Clone)]
+struct DebugService<S> {
+    inner: S,
+    ordinal: usize,
+}
+
+impl<S, Req> Service<Req> for DebugService<S>
+where
+    S: Service<Req> + Send + 'static,
+    S::Future: Send + 'static,
+    S::Response: Send + 'static,
+    S::Error: Send + 'static,
+    Req: Send + 'static,
+{
+    type Response = S::Response;
+    type Error = S::Error;
+    type Future = Pin<Box<dyn Future<Output = Result<Self::Response, Self::Error>> + Send>>;
+
+    fn poll_ready(
+        &mut self,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Result<(), Self::Error>> {
+        self.inner.poll_ready(cx)
+    }
+
+    fn call(&mut self, request: Req) -> Self::Future {
+        let ordinal = self.ordinal;
+        let future = self.inner.call(request);
+        Box::pin(async move {
+            let result = future.await;
+            startup_debug::stage(
+                "api.service.exit",
+                format_args!(
+                    "ordinal={ordinal} result={}",
+                    startup_debug::service_outcome(result.is_ok())
+                ),
+            );
+            result
+        })
+    }
 }
 
 #[cfg(test)]
@@ -120,6 +163,35 @@ mod loopback_tests {
     }
 }
 
+async fn observe_api_server_task<E: Send + 'static>(
+    task: tokio::task::JoinHandle<Result<(), E>>,
+    transport: &'static str,
+) {
+    match task.await {
+        Ok(Ok(())) => startup_debug::stage(
+            "api.serve.task.exit",
+            format_args!(
+                "transport={transport} outcome={}",
+                startup_debug::serve_outcome(true)
+            ),
+        ),
+        Ok(Err(_)) => startup_debug::stage(
+            "api.serve.task.exit",
+            format_args!(
+                "transport={transport} outcome={}",
+                startup_debug::serve_outcome(false)
+            ),
+        ),
+        Err(join_error) => startup_debug::stage(
+            "api.serve.task.exit",
+            format_args!(
+                "transport={transport} outcome={}",
+                startup_debug::task_outcome(join_error.is_panic(), join_error.is_cancelled())
+            ),
+        ),
+    }
+}
+
 impl<A, I, S> axum_server::accept::Accept<I, S> for DebugAcceptor<A>
 where
     A: axum_server::accept::Accept<I, S> + Clone + Send + Sync + 'static,
@@ -130,7 +202,7 @@ where
     S: Send + 'static,
 {
     type Stream = A::Stream;
-    type Service = A::Service;
+    type Service = DebugService<A::Service>;
     type Future = Pin<Box<dyn Future<Output = io::Result<(Self::Stream, Self::Service)>> + Send>>;
 
     fn accept(&self, stream: I, service: S) -> Self::Future {
@@ -142,14 +214,28 @@ where
         let future = self.inner.clone().accept(stream, service);
         Box::pin(async move {
             let result = future.await;
-            startup_debug::stage(
-                "api.tls_handshake.exit",
-                format_args!(
-                    "ordinal={ordinal} result={}",
-                    if result.is_ok() { "ok" } else { "error" }
-                ),
-            );
-            result
+            match result {
+                Ok((stream, service)) => {
+                    startup_debug::stage(
+                        "api.tls_handshake.exit",
+                        format_args!("ordinal={ordinal} result=ok"),
+                    );
+                    Ok((
+                        stream,
+                        DebugService {
+                            inner: service,
+                            ordinal,
+                        },
+                    ))
+                }
+                Err(error) => {
+                    startup_debug::stage(
+                        "api.tls_handshake.exit",
+                        format_args!("ordinal={ordinal} result=error"),
+                    );
+                    Err(error)
+                }
+            }
         })
     }
 }
@@ -536,22 +622,31 @@ where
         let handle = axum_server::Handle::<std::net::SocketAddr>::new();
         let ready_handle = handle.clone();
         let h_shutdown = handle.clone();
-        task::spawn(Box::pin(async move {
+        let api_task = task::spawn(Box::pin(async move {
             let _alive = api_server_alive;
             let listener = std_listener;
             let acceptor = axum_server::tls_rustls::RustlsAcceptor::new(config)
                 .acceptor(ConfiguredStreamAcceptor);
             let acceptor = DebugAcceptor { inner: acceptor };
             startup_debug::stage("api.accept.loop.entry", "transport=tls");
-            axum_server::from_tcp(listener)
+            let result = axum_server::from_tcp(listener)
                 // errors when the socket is blocking
                 .expect("properly configured TCP listener")
                 .acceptor(acceptor)
                 .handle(handle)
                 .serve(router_api.into_make_service())
                 .await
-                .map_err(|err| error!("API server stopped: {err}"))
+                .map_err(|err| error!("API server stopped: {err}"));
+            startup_debug::stage(
+                "api.serve.exit",
+                format_args!(
+                    "transport=tls outcome={}",
+                    startup_debug::serve_outcome(result.is_ok())
+                ),
+            );
+            result
         }));
+        task::spawn(observe_api_server_task(api_task, "tls"));
         wait_for_api_server(&ready_handle).await?;
         let rx = rx_shutdown.clone();
         task::spawn(async move {
@@ -568,17 +663,26 @@ where
             })?;
         startup_debug::stage("api.bind.success", format_args!("addr={api_addr}"));
 
-        task::spawn(Box::pin(async move {
+        let api_task = task::spawn(Box::pin(async move {
             let _alive = api_server_alive;
             startup_debug::stage("api.accept.loop.entry", "transport=tcp");
-            axum::serve(
+            let result = axum::serve(
                 listener.tap_io(configure_tcp_stream),
                 router_api.into_make_service(),
             )
             .with_graceful_shutdown(shutdown_signal(rx_shutdown))
             .await
-            .map_err(|err| error!("API server stopped: {err}"))
+            .map_err(|err| error!("API server stopped: {err}"));
+            startup_debug::stage(
+                "api.serve.exit",
+                format_args!(
+                    "transport=tcp outcome={}",
+                    startup_debug::serve_outcome(result.is_ok())
+                ),
+            );
+            result
         }));
+        task::spawn(observe_api_server_task(api_task, "tcp"));
         task::yield_now().await;
     }
 
