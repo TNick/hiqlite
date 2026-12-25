@@ -34,6 +34,68 @@ struct DebugService<S> {
     ordinal: usize,
 }
 
+#[derive(Clone, Copy, Debug)]
+struct DebugAddress(SocketAddr);
+
+struct DebugListener {
+    inner: tokio::net::TcpListener,
+    transport: &'static str,
+}
+
+impl axum_server::Address for DebugAddress {
+    type Stream = tokio::net::TcpStream;
+    type Listener = DebugListener;
+}
+
+impl axum_server::AddrListener<tokio::net::TcpStream, DebugAddress> for DebugListener {
+    async fn bind_to(addr: DebugAddress) -> io::Result<Self> {
+        Ok(Self {
+            inner: tokio::net::TcpListener::bind(addr.0).await?,
+            transport: "tls",
+        })
+    }
+
+    async fn accept_stream(&self) -> io::Result<(tokio::net::TcpStream, DebugAddress)> {
+        startup_debug::stage(
+            "api.listener.accept.wait",
+            format_args!("transport={} state=open", self.transport),
+        );
+        match self.inner.accept().await {
+            Ok((stream, addr)) => {
+                startup_debug::stage(
+                    "api.listener.accept.wake",
+                    format_args!("transport={} outcome=accepted state=open", self.transport),
+                );
+                Ok((stream, DebugAddress(addr)))
+            }
+            Err(error) => {
+                startup_debug::stage(
+                    "api.listener.accept.wake",
+                    format_args!(
+                        "transport={} outcome=error kind={} state=open",
+                        self.transport,
+                        startup_debug::io_error_kind(error.kind())
+                    ),
+                );
+                Err(error)
+            }
+        }
+    }
+
+    fn get_local_addr(&self) -> io::Result<DebugAddress> {
+        self.inner.local_addr().map(DebugAddress)
+    }
+}
+
+impl Drop for DebugListener {
+    fn drop(&mut self) {
+        startup_debug::stage(
+            "api.listener.close.request",
+            format_args!("transport={} state=closing owner=server", self.transport),
+        );
+    }
+}
+
 impl<S, Req> Service<Req> for DebugService<S>
 where
     S: Service<Req> + Send + 'static,
@@ -619,7 +681,7 @@ where
             .expect("Converting a fresh, idle TCP listener to std should not fail");
 
         let config = config.server_config(&node_config.listen_addr_api).await;
-        let handle = axum_server::Handle::<std::net::SocketAddr>::new();
+        let handle = axum_server::Handle::<DebugAddress>::new();
         let ready_handle = handle.clone();
         let h_shutdown = handle.clone();
         let api_task = task::spawn(Box::pin(async move {
@@ -629,14 +691,20 @@ where
                 .acceptor(ConfiguredStreamAcceptor);
             let acceptor = DebugAcceptor { inner: acceptor };
             startup_debug::stage("api.accept.loop.entry", "transport=tls");
-            let result = axum_server::from_tcp(listener)
-                // errors when the socket is blocking
-                .expect("properly configured TCP listener")
-                .acceptor(acceptor)
-                .handle(handle)
-                .serve(router_api.into_make_service())
-                .await
-                .map_err(|err| error!("API server stopped: {err}"));
+            startup_debug::stage(
+                "api.listener.open",
+                "transport=tls state=open owner=api_server",
+            );
+            let result = axum_server::Server::from_listener(DebugListener {
+                inner: tokio::net::TcpListener::from_std(listener)
+                    .expect("properly configured TCP listener"),
+                transport: "tls",
+            })
+            .acceptor(acceptor)
+            .handle(handle)
+            .serve(router_api.into_make_service())
+            .await
+            .map_err(|err| error!("API server stopped: {err}"));
             startup_debug::stage(
                 "api.serve.exit",
                 format_args!(
@@ -818,8 +886,8 @@ where
     Ok(client)
 }
 
-async fn wait_for_api_server(
-    handle: &axum_server::Handle<std::net::SocketAddr>,
+async fn wait_for_api_server<A: axum_server::Address>(
+    handle: &axum_server::Handle<A>,
 ) -> Result<(), Error> {
     handle
         .listening()

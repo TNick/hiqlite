@@ -64,6 +64,16 @@ pub(crate) fn service_outcome(succeeded: bool) -> &'static str {
     if succeeded { "ok" } else { "error" }
 }
 
+pub(crate) fn io_error_kind(kind: std::io::ErrorKind) -> &'static str {
+    match kind {
+        std::io::ErrorKind::ConnectionAborted => "connection_aborted",
+        std::io::ErrorKind::ConnectionReset => "connection_reset",
+        std::io::ErrorKind::Interrupted => "interrupted",
+        std::io::ErrorKind::NotConnected => "not_connected",
+        _ => "other",
+    }
+}
+
 /// Emit bounded, secret-free startup stage diagnostics when explicitly enabled.
 /// Addresses and fixed stage/result labels are safe; configuration secrets and error text are
 /// deliberately excluded so this remains useful in daemon stderr receipts.
@@ -89,8 +99,8 @@ pub(crate) async fn dispatch(request: Request, next: Next) -> Response {
 #[cfg(test)]
 mod tests {
     use super::{
-        API_ACCEPT_ORDINAL, STARTUP_DEBUG_COUNT, STARTUP_DEBUG_MAX, accept_iteration, record,
-        serve_outcome, service_outcome, should_emit, task_outcome,
+        API_ACCEPT_ORDINAL, STARTUP_DEBUG_COUNT, STARTUP_DEBUG_MAX, accept_iteration,
+        io_error_kind, record, serve_outcome, service_outcome, should_emit, task_outcome,
     };
 
     #[test]
@@ -144,5 +154,21 @@ mod tests {
         assert_eq!(task_outcome(false, false), "aborted");
         assert_eq!(service_outcome(true), "ok");
         assert_eq!(service_outcome(false), "error");
+    }
+
+    #[test]
+    fn listener_diagnostics_use_fixed_secret_free_labels() {
+        assert_eq!(
+            record(
+                "api.listener.accept.wake",
+                "transport=tls outcome=accepted state=open"
+            ),
+            "[hiqlite startup] stage=api.listener.accept.wake transport=tls outcome=accepted state=open"
+        );
+        assert_eq!(
+            io_error_kind(std::io::ErrorKind::ConnectionReset),
+            "connection_reset"
+        );
+        assert_eq!(io_error_kind(std::io::ErrorKind::PermissionDenied), "other");
     }
 }
