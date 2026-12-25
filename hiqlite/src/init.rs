@@ -678,13 +678,14 @@ pub async fn become_cluster_member(
     // membership modification, we can get into a deadlock situation on the leader.
     // We want to wait until we are a commited Raft learner.
     {
-        let mut metrics = helpers::get_raft_view(&state, raft_type)?;
+        let mut metrics =
+            helpers::get_raft_view_off_runtime(state.clone(), raft_type.clone()).await?;
 
         let mut are_we_learner = metrics.membership.nodes().any(|(id, _)| *id == state.id);
         while !are_we_learner {
             info!("Waiting until we are a replicated Raft Learner ...",);
             time::sleep(Duration::from_secs(1)).await;
-            metrics = helpers::get_raft_view(&state, raft_type)?;
+            metrics = helpers::get_raft_view_off_runtime(state.clone(), raft_type.clone()).await?;
             are_we_learner = metrics.membership.nodes().any(|(id, _)| *id == state.id);
         }
         info!(
@@ -726,7 +727,8 @@ pub async fn become_cluster_member(
     );
 
     {
-        let mut metrics = helpers::get_raft_view(&state, raft_type)?;
+        let mut metrics =
+            helpers::get_raft_view_off_runtime(state.clone(), raft_type.clone()).await?;
 
         // To smooth out startups, wait until this node has replicated its
         // own voter state logs.
@@ -734,7 +736,7 @@ pub async fn become_cluster_member(
         while !are_we_voter {
             info!("Waiting until we are a replicated Raft Voter ...",);
             time::sleep(Duration::from_secs(1)).await;
-            metrics = helpers::get_raft_view(&state, raft_type)?;
+            metrics = helpers::get_raft_view_off_runtime(state.clone(), raft_type.clone()).await?;
             are_we_voter = metrics.membership.voter_ids().any(|id| id == state.id);
         }
         info!(
@@ -887,7 +889,11 @@ async fn try_become(
                         if leader_id == this_node {
                             if !helpers::is_raft_initialized(state, raft_type).await? {
                                 let leader = helpers::get_raft_leader(state, raft_type).await;
-                                let metrics = helpers::get_raft_view(state, raft_type)?;
+                                let metrics = helpers::get_raft_view_off_runtime(
+                                    state.clone(),
+                                    raft_type.clone(),
+                                )
+                                .await?;
 
                                 panic!(
                                     r"
