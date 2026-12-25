@@ -1552,11 +1552,26 @@ mod tests {
 
     #[tokio::test(flavor = "current_thread")]
     async fn blocking_metric_read_does_not_starve_membership_handler() {
-        let metric_read = tokio::spawn(crate::helpers::run_off_runtime(|| {
-            std::thread::sleep(Duration::from_millis(100));
+        let (started_tx, started_rx) = tokio::sync::oneshot::channel();
+        let (handler_done_tx, handler_done_rx) = std::sync::mpsc::channel();
+        let metric_read = tokio::spawn(crate::helpers::run_off_runtime(move || {
+            started_tx
+                .send(())
+                .map_err(|()| Error::Error("metric read start receiver dropped".into()))?;
+            handler_done_rx
+                .recv_timeout(Duration::from_millis(250))
+                .map_err(|_| Error::Error("membership handler did not run".into()))?;
             Ok(())
         }));
-        let handler = tokio::spawn(async { "membership-handler-ran" });
+        let handler = tokio::spawn(async move {
+            started_rx
+                .await
+                .expect("metric read should start before the handler responds");
+            handler_done_tx
+                .send(())
+                .expect("metric read should still be waiting for the handler");
+            "membership-handler-ran"
+        });
 
         assert_eq!(handler.await.unwrap(), "membership-handler-ran");
         metric_read.await.unwrap().unwrap();
