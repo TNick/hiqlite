@@ -1,3 +1,6 @@
+use axum::extract::Request;
+use axum::middleware::Next;
+use axum::response::Response;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 const STARTUP_DEBUG_MAX: usize = 128;
@@ -12,4 +15,17 @@ pub(crate) fn stage(name: &'static str, detail: impl std::fmt::Display) {
     {
         eprintln!("[hiqlite startup] stage={name} {detail}");
     }
+}
+
+pub(crate) async fn dispatch(request: Request, next: Next) -> Response {
+    stage(
+        "api.dispatch.entry",
+        format_args!("method={}", request.method()),
+    );
+    let response = next.run(request).await;
+    stage(
+        "api.dispatch.exit",
+        format_args!("status={}", response.status().as_u16()),
+    );
+    response
 }

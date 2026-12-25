@@ -11,13 +11,48 @@ use axum::routing::{get, post};
 use axum::serve::ListenerExt;
 use jiff::Timestamp;
 use std::fmt::Debug;
+use std::future::Future;
+use std::io;
 use std::net::SocketAddr;
+use std::pin::Pin;
 use std::str::FromStr;
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 use tokio::sync::Mutex;
 use tokio::task;
 use tracing::{debug, error, info};
+
+#[derive(Clone)]
+struct DebugAcceptor<A> {
+    inner: A,
+}
+
+impl<A, I, S> axum_server::accept::Accept<I, S> for DebugAcceptor<A>
+where
+    A: axum_server::accept::Accept<I, S> + Clone + Send + Sync + 'static,
+    A::Future: Send + 'static,
+    A::Stream: Send + 'static,
+    A::Service: Send + 'static,
+    I: Send + 'static,
+    S: Send + 'static,
+{
+    type Stream = A::Stream;
+    type Service = A::Service;
+    type Future = Pin<Box<dyn Future<Output = io::Result<(Self::Stream, Self::Service)>> + Send>>;
+
+    fn accept(&self, stream: I, service: S) -> Self::Future {
+        startup_debug::stage("api.accept.entry", "transport=tls");
+        let future = self.inner.clone().accept(stream, service);
+        Box::pin(async move {
+            let result = future.await;
+            startup_debug::stage(
+                "api.tls_handshake.exit",
+                format_args!("result={}", if result.is_ok() { "ok" } else { "error" }),
+            );
+            result
+        })
+    }
+}
 
 #[cfg(feature = "backup")]
 use crate::backup;
@@ -380,6 +415,8 @@ where
     #[cfg(feature = "dashboard")]
     dashboard::set_api_tls(node_config.tls_api.is_some());
 
+    let router_api = router_api.layer(axum::middleware::from_fn(startup_debug::dispatch));
+
     info!("api external listening on {api_addr}");
     startup_debug::stage("api.bind.entry", format_args!("addr={api_addr}"));
     if let Some(config) = &node_config.tls_api {
@@ -404,6 +441,8 @@ where
             let listener = std_listener;
             let acceptor = axum_server::tls_rustls::RustlsAcceptor::new(config)
                 .acceptor(ConfiguredStreamAcceptor);
+            let acceptor = DebugAcceptor { inner: acceptor };
+            startup_debug::stage("api.accept.loop.entry", "transport=tls");
             axum_server::from_tcp(listener)
                 // errors when the socket is blocking
                 .expect("properly configured TCP listener")
@@ -431,6 +470,7 @@ where
 
         task::spawn(Box::pin(async move {
             let _alive = api_server_alive;
+            startup_debug::stage("api.accept.loop.entry", "transport=tcp");
             axum::serve(
                 listener.tap_io(configure_tcp_stream),
                 router_api.into_make_service(),
@@ -456,6 +496,16 @@ where
         .map(|c| c.client_identity_pem())
         .transpose()?
         .flatten();
+    startup_debug::stage(
+        "api.server.config",
+        format_args!(
+            "tls={} tls_no_verify={} root_ca={} client_identity={}",
+            tls_api,
+            tls_no_verify_api,
+            root_ca_pem_api.is_some(),
+            client_identity_pem_api.is_some(),
+        ),
+    );
     #[cfg(feature = "sqlite")]
     let member_db = {
         let st = state.clone();
