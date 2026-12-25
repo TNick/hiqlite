@@ -5,6 +5,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 
 const STARTUP_DEBUG_MAX: usize = 128;
 static STARTUP_DEBUG_COUNT: AtomicUsize = AtomicUsize::new(0);
+static API_ACCEPT_ORDINAL: AtomicUsize = AtomicUsize::new(0);
 
 fn record(name: &'static str, detail: impl std::fmt::Display) -> String {
     format!("[hiqlite startup] stage={name} {detail}")
@@ -32,6 +33,15 @@ fn should_emit(enabled: bool) -> bool {
     }
 }
 
+pub(crate) fn accept_iteration(transport: &'static str) -> usize {
+    let ordinal = API_ACCEPT_ORDINAL.fetch_add(1, Ordering::Relaxed) + 1;
+    stage(
+        "api.accept.loop.iteration",
+        format_args!("transport={transport} ordinal={ordinal} loop_live=true"),
+    );
+    ordinal
+}
+
 /// Emit bounded, secret-free startup stage diagnostics when explicitly enabled.
 /// Addresses and fixed stage/result labels are safe; configuration secrets and error text are
 /// deliberately excluded so this remains useful in daemon stderr receipts.
@@ -56,7 +66,10 @@ pub(crate) async fn dispatch(request: Request, next: Next) -> Response {
 
 #[cfg(test)]
 mod tests {
-    use super::{STARTUP_DEBUG_COUNT, STARTUP_DEBUG_MAX, record, should_emit};
+    use super::{
+        API_ACCEPT_ORDINAL, STARTUP_DEBUG_COUNT, STARTUP_DEBUG_MAX, accept_iteration, record,
+        should_emit,
+    };
 
     #[test]
     fn diagnostic_records_have_fixed_labels_and_no_secret_fields() {
@@ -91,5 +104,12 @@ mod tests {
             STARTUP_DEBUG_COUNT.load(std::sync::atomic::Ordering::Relaxed),
             STARTUP_DEBUG_MAX
         );
+    }
+
+    #[test]
+    fn accept_iteration_counter_is_monotonic() {
+        API_ACCEPT_ORDINAL.store(0, std::sync::atomic::Ordering::Relaxed);
+        assert_eq!(accept_iteration("tls"), 1);
+        assert_eq!(accept_iteration("tls"), 2);
     }
 }

@@ -25,6 +25,8 @@ use crate::startup_debug;
 #[cfg(any(feature = "cache", feature = "sqlite"))]
 use std::collections::BTreeMap;
 use std::env;
+use std::error::Error as _;
+use std::io;
 use std::sync::atomic::{AtomicUsize, Ordering};
 #[cfg(any(feature = "cache", feature = "sqlite"))]
 use tracing::info;
@@ -295,10 +297,68 @@ static MEMBERSHIP_DEBUG_COUNT: AtomicUsize = AtomicUsize::new(0);
 /// filter excludes debug records. URLs contain only configured peer addresses; response bodies and
 /// bearer material are never printed.
 fn debug_membership_probe(message: impl std::fmt::Display) {
-    if std::env::var_os("HQL_DEBUG_MEMBERSHIP_DISCOVERY").is_some()
-        && MEMBERSHIP_DEBUG_COUNT.fetch_add(1, Ordering::Relaxed) < MEMBERSHIP_DEBUG_MAX
-    {
+    if should_emit_membership_debug(std::env::var_os("HQL_DEBUG_MEMBERSHIP_DISCOVERY").is_some()) {
         eprintln!("[hiqlite membership-discovery] {message}");
+    }
+}
+
+fn should_emit_membership_debug(enabled: bool) -> bool {
+    if !enabled {
+        return false;
+    }
+
+    let mut count = MEMBERSHIP_DEBUG_COUNT.load(Ordering::Relaxed);
+    loop {
+        if count >= MEMBERSHIP_DEBUG_MAX {
+            return false;
+        }
+        match MEMBERSHIP_DEBUG_COUNT.compare_exchange_weak(
+            count,
+            count + 1,
+            Ordering::Relaxed,
+            Ordering::Relaxed,
+        ) {
+            Ok(_) => return true,
+            Err(updated) => count = updated,
+        }
+    }
+}
+
+fn membership_transport_error_label(error: &reqwest::Error) -> &'static str {
+    let mut tls = false;
+    let mut io_kind = None;
+    let mut source = error.source();
+    while let Some(cause) = source {
+        if cause.downcast_ref::<rustls::Error>().is_some() {
+            tls = true;
+        }
+        if let Some(io_error) = cause.downcast_ref::<io::Error>() {
+            io_kind = Some(io_error.kind());
+        }
+        source = cause.source();
+    }
+    membership_transport_label(error.is_timeout(), error.is_connect(), tls, io_kind)
+}
+
+fn membership_transport_label(
+    is_timeout: bool,
+    is_connect: bool,
+    has_tls_source: bool,
+    io_kind: Option<io::ErrorKind>,
+) -> &'static str {
+    if is_timeout {
+        return "connect_timeout";
+    }
+    if !is_connect {
+        return "unknown";
+    }
+    if has_tls_source {
+        return "tls";
+    }
+    match io_kind {
+        Some(io::ErrorKind::ConnectionRefused) => "connect_refused",
+        Some(io::ErrorKind::TimedOut) => "connect_timeout",
+        _ => "connect",
     }
 }
 
@@ -316,8 +376,9 @@ async fn ask_peer_membership(client: &reqwest::Client, url: &str, secret_api: &s
     let resp = match client.get(url).bearer_auth(secret_api).send().await {
         Ok(resp) => resp,
         Err(err) => {
-            debug_membership_probe(format_args!("url={url} transport_error={err}"));
-            debug!("Error sending membership request to {url}: {err}");
+            let error_source = membership_transport_error_label(&err);
+            debug_membership_probe(format_args!("url={url} error_source={error_source}"));
+            debug!("Error sending membership request to {url}: source={error_source}");
             return PeerAnswer::Unreachable;
         }
     };
@@ -1554,6 +1615,37 @@ mod tests {
             "peer-controlled text must never appear in bounded discovery diagnostics".into(),
         );
         assert_eq!(membership_error_label(&err), "config");
+    }
+
+    #[test]
+    fn membership_transport_categories_are_fixed_and_safe() {
+        assert_eq!(
+            membership_transport_label(false, true, false, Some(io::ErrorKind::ConnectionRefused)),
+            "connect_refused"
+        );
+        assert_eq!(
+            membership_transport_label(true, true, false, Some(io::ErrorKind::TimedOut)),
+            "connect_timeout"
+        );
+        assert_eq!(membership_transport_label(false, true, true, None), "tls");
+        assert_eq!(
+            membership_transport_label(false, false, false, None),
+            "unknown"
+        );
+    }
+
+    #[test]
+    fn membership_debug_gate_and_cap_are_enforced() {
+        MEMBERSHIP_DEBUG_COUNT.store(0, Ordering::Relaxed);
+        assert!(!should_emit_membership_debug(false));
+        assert_eq!(MEMBERSHIP_DEBUG_COUNT.load(Ordering::Relaxed), 0);
+        for _ in 0..(MEMBERSHIP_DEBUG_MAX + 32) {
+            let _ = should_emit_membership_debug(true);
+        }
+        assert_eq!(
+            MEMBERSHIP_DEBUG_COUNT.load(Ordering::Relaxed),
+            MEMBERSHIP_DEBUG_MAX
+        );
     }
 
     #[tokio::test(flavor = "current_thread")]

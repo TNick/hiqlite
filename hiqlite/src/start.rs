@@ -41,13 +41,20 @@ where
     type Future = Pin<Box<dyn Future<Output = io::Result<(Self::Stream, Self::Service)>> + Send>>;
 
     fn accept(&self, stream: I, service: S) -> Self::Future {
-        startup_debug::stage("api.accept.entry", "transport=tls");
+        let ordinal = startup_debug::accept_iteration("tls");
+        startup_debug::stage(
+            "api.accept.entry",
+            format_args!("transport=tls ordinal={ordinal} loop_live=true"),
+        );
         let future = self.inner.clone().accept(stream, service);
         Box::pin(async move {
             let result = future.await;
             startup_debug::stage(
                 "api.tls_handshake.exit",
-                format_args!("result={}", if result.is_ok() { "ok" } else { "error" }),
+                format_args!(
+                    "ordinal={ordinal} result={}",
+                    if result.is_ok() { "ok" } else { "error" }
+                ),
             );
             result
         })
