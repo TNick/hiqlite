@@ -743,12 +743,12 @@ where
         #[cfg(feature = "cache")]
         leader_watch_cache,
         raft_lock: Arc::new(Mutex::new(())),
-        secret_api: node_config.secret_api,
-        secret_metrics: node_config.secret_metrics,
-        secret_raft: node_config.secret_raft,
+        secret_api: node_config.secret_api.clone(),
+        secret_metrics: node_config.secret_metrics.clone(),
+        secret_raft: node_config.secret_raft.clone(),
         #[cfg(feature = "dashboard")]
         dashboard: dashboard::DashboardState {
-            password_dashboard: node_config.password_dashboard,
+            password_dashboard: node_config.password_dashboard.clone(),
         },
         #[cfg(any(feature = "backup", feature = "dashboard"))]
         client_request_id: std::sync::atomic::AtomicUsize::new(0),
@@ -1024,6 +1024,14 @@ where
     }
 
     startup_debug::stage("api.serve.ready", format_args!("addr={api_addr}"));
+
+    // Pristine node-1 formation performs authenticated HTTP discovery of its peers.  Keep that
+    // discovery after the API accept loop is live; otherwise a concurrent fresh cluster can
+    // deadlock with every node waiting for a peer whose listener has not been started yet.
+    #[cfg(feature = "sqlite")]
+    init::init_pristine_node_1_db(&state.raft_db.raft, &node_config).await?;
+    #[cfg(feature = "cache")]
+    init::init_pristine_node_1_cache(&state.raft_cache.raft, &node_config).await?;
 
     #[cfg(any(feature = "cache", feature = "sqlite"))]
     let root_ca_pem_api = node_config

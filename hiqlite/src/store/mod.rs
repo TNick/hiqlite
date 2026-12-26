@@ -148,8 +148,6 @@ pub(crate) async fn start_raft_db(
     )
     .await?;
 
-    init::init_pristine_node_1_db(&raft, node_config).await?;
-
     Ok(StateRaftDB {
         raft,
         shutdown_handle,
@@ -275,8 +273,6 @@ where
         // An in-memory log store starts empty, so there is nothing to replay.
         (raft, None, None)
     };
-
-    init::init_pristine_node_1_cache(&raft, node_config).await?;
 
     #[cfg(feature = "dlock")]
     crate::store::state_machine::memory::dlock_handler::spawn_expiry(
