@@ -14,6 +14,10 @@ use std::fmt::Debug;
 use std::future::Future;
 use std::io;
 use std::net::SocketAddr;
+#[cfg(unix)]
+use std::os::fd::AsRawFd;
+#[cfg(windows)]
+use std::os::windows::io::AsRawSocket;
 use std::pin::Pin;
 use std::str::FromStr;
 use std::sync::Arc;
@@ -42,6 +46,42 @@ struct DebugListener {
     transport: &'static str,
 }
 
+fn std_listener_identity(listener: &std::net::TcpListener) -> (String, String) {
+    let fd = listener_fd(listener);
+    let local_addr = listener
+        .local_addr()
+        .map_or_else(|_| "unavailable".to_string(), |addr| addr.to_string());
+    (fd, local_addr)
+}
+
+fn tokio_listener_identity(listener: &tokio::net::TcpListener) -> (String, String) {
+    let fd = listener_fd(listener);
+    let local_addr = listener
+        .local_addr()
+        .map_or_else(|_| "unavailable".to_string(), |addr| addr.to_string());
+    (fd, local_addr)
+}
+
+#[cfg(unix)]
+fn listener_fd<T: AsRawFd>(listener: &T) -> String {
+    listener.as_raw_fd().to_string()
+}
+
+#[cfg(windows)]
+fn listener_fd<T: AsRawSocket>(listener: &T) -> String {
+    listener.as_raw_socket().to_string()
+}
+
+#[cfg(not(any(unix, windows)))]
+fn listener_fd<T>(_listener: &T) -> String {
+    "unsupported".to_string()
+}
+
+fn listener_detail(listener: &tokio::net::TcpListener) -> String {
+    let (fd, local_addr) = tokio_listener_identity(listener);
+    format!("fd={fd} local_addr={local_addr}")
+}
+
 impl axum_server::Address for DebugAddress {
     type Stream = tokio::net::TcpStream;
     type Listener = DebugListener;
@@ -58,13 +98,21 @@ impl axum_server::AddrListener<tokio::net::TcpStream, DebugAddress> for DebugLis
     async fn accept_stream(&self) -> io::Result<(tokio::net::TcpStream, DebugAddress)> {
         startup_debug::stage(
             "api.listener.accept.wait",
-            format_args!("transport={} state=open", self.transport),
+            format_args!(
+                "transport={} {} state=open owner=accept_loop",
+                self.transport,
+                listener_detail(&self.inner)
+            ),
         );
         match self.inner.accept().await {
             Ok((stream, addr)) => {
                 startup_debug::stage(
                     "api.listener.accept.wake",
-                    format_args!("transport={} outcome=accepted state=open", self.transport),
+                    format_args!(
+                        "transport={} {} outcome=accepted state=open owner=accept_loop",
+                        self.transport,
+                        listener_detail(&self.inner)
+                    ),
                 );
                 Ok((stream, DebugAddress(addr)))
             }
@@ -72,8 +120,9 @@ impl axum_server::AddrListener<tokio::net::TcpStream, DebugAddress> for DebugLis
                 startup_debug::stage(
                     "api.listener.accept.wake",
                     format_args!(
-                        "transport={} outcome=error kind={} state=open",
+                        "transport={} {} outcome=error kind={} state=open owner=accept_loop",
                         self.transport,
+                        listener_detail(&self.inner),
                         startup_debug::io_error_kind(error.kind())
                     ),
                 );
@@ -91,7 +140,11 @@ impl Drop for DebugListener {
     fn drop(&mut self) {
         startup_debug::stage(
             "api.listener.close.request",
-            format_args!("transport={} state=closing owner=server", self.transport),
+            format_args!(
+                "transport={} {} state=closing owner=server",
+                self.transport,
+                listener_detail(&self.inner)
+            ),
         );
     }
 }
@@ -676,6 +729,13 @@ where
                 )
             })?;
         startup_debug::stage("api.bind.success", format_args!("addr={api_addr}"));
+        let (tokio_fd, tokio_local_addr) = tokio_listener_identity(&listener);
+        startup_debug::stage(
+            "api.listener.fd.handoff",
+            format_args!(
+                "transport=tls fd={tokio_fd} local_addr={tokio_local_addr} owner=api_server stage=into_std"
+            ),
+        );
         let std_listener = listener
             .into_std()
             .expect("Converting a fresh, idle TCP listener to std should not fail");
@@ -691,13 +751,24 @@ where
                 .acceptor(ConfiguredStreamAcceptor);
             let acceptor = DebugAcceptor { inner: acceptor };
             startup_debug::stage("api.accept.loop.entry", "transport=tls");
+            let (handoff_fd, handoff_local_addr) = std_listener_identity(&listener);
+            startup_debug::stage(
+                "api.listener.fd.handoff",
+                format_args!(
+                    "transport=tls fd={handoff_fd} local_addr={handoff_local_addr} owner=api_server stage=from_std"
+                ),
+            );
+            let tokio_listener = tokio::net::TcpListener::from_std(listener)
+                .expect("properly configured TCP listener");
+            let (opened_fd, opened_local_addr) = tokio_listener_identity(&tokio_listener);
             startup_debug::stage(
                 "api.listener.open",
-                "transport=tls state=open owner=api_server",
+                format_args!(
+                    "transport=tls fd={opened_fd} local_addr={opened_local_addr} state=open owner=DebugListener stage=from_std"
+                ),
             );
             let result = axum_server::Server::from_listener(DebugListener {
-                inner: tokio::net::TcpListener::from_std(listener)
-                    .expect("properly configured TCP listener"),
+                inner: tokio_listener,
                 transport: "tls",
             })
             .acceptor(acceptor)
