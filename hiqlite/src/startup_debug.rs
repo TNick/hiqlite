@@ -161,9 +161,9 @@ mod tests {
         assert_eq!(
             record(
                 "api.listener.accept.wake",
-                "transport=tls fd=7 local_addr=127.0.0.1:443 outcome=accepted state=open owner=accept_loop"
+                "transport=tls fd=7 local_addr=127.0.0.1:443 kernel_listen=true outcome=accepted state=open owner=accept_loop"
             ),
-            "[hiqlite startup] stage=api.listener.accept.wake transport=tls fd=7 local_addr=127.0.0.1:443 outcome=accepted state=open owner=accept_loop"
+            "[hiqlite startup] stage=api.listener.accept.wake transport=tls fd=7 local_addr=127.0.0.1:443 kernel_listen=true outcome=accepted state=open owner=accept_loop"
         );
         let handoff = record(
             "api.listener.fd.handoff",

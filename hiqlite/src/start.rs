@@ -10,6 +10,7 @@ use axum::Router;
 use axum::routing::{get, post};
 use axum::serve::ListenerExt;
 use jiff::Timestamp;
+use socket2::SockRef;
 use std::fmt::Debug;
 use std::future::Future;
 use std::io;
@@ -79,7 +80,44 @@ fn listener_fd<T>(_listener: &T) -> String {
 
 fn listener_detail(listener: &tokio::net::TcpListener) -> String {
     let (fd, local_addr) = tokio_listener_identity(listener);
-    format!("fd={fd} local_addr={local_addr}")
+    format!(
+        "fd={fd} local_addr={local_addr} kernel_listen={}",
+        listener_kernel_state(listener)
+    )
+}
+
+#[cfg(all(
+    unix,
+    any(
+        target_os = "aix",
+        target_os = "android",
+        target_os = "freebsd",
+        target_os = "fuchsia",
+        target_os = "linux",
+        target_os = "cygwin",
+    )
+))]
+fn listener_kernel_state(listener: &tokio::net::TcpListener) -> &'static str {
+    match SockRef::from(listener).is_listener() {
+        Ok(true) => "true",
+        Ok(false) => "false",
+        Err(_) => "unavailable",
+    }
+}
+
+#[cfg(not(all(
+    unix,
+    any(
+        target_os = "aix",
+        target_os = "android",
+        target_os = "freebsd",
+        target_os = "fuchsia",
+        target_os = "linux",
+        target_os = "cygwin",
+    )
+)))]
+fn listener_kernel_state(_listener: &tokio::net::TcpListener) -> &'static str {
+    "unsupported"
 }
 
 impl axum_server::Address for DebugAddress {
@@ -187,7 +225,7 @@ where
 
 #[cfg(test)]
 mod loopback_tests {
-    use super::DebugAcceptor;
+    use super::{DebugAcceptor, listener_kernel_state};
     use crate::network::tcp_socket::ConfiguredStreamAcceptor;
     use axum::Router;
     use axum::routing::get;
@@ -195,7 +233,7 @@ mod loopback_tests {
     use rustls::pki_types::{CertificateDer, ServerName};
     use std::sync::Arc;
     use std::time::Duration;
-    use tokio::net::TcpStream;
+    use tokio::net::{TcpListener, TcpStream};
     use tokio::time::{sleep, timeout};
     use tokio_rustls::TlsConnector;
 
@@ -275,6 +313,23 @@ mod loopback_tests {
 
         handle.graceful_shutdown(Some(Duration::from_secs(1)));
         let _ = timeout(Duration::from_secs(2), server_task).await;
+    }
+
+    #[cfg(all(
+        unix,
+        any(
+            target_os = "aix",
+            target_os = "android",
+            target_os = "freebsd",
+            target_os = "fuchsia",
+            target_os = "linux",
+            target_os = "cygwin",
+        )
+    ))]
+    #[tokio::test]
+    async fn kernel_listener_state_reports_a_real_listening_socket() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        assert_eq!(listener_kernel_state(&listener), "true");
     }
 }
 
@@ -760,11 +815,11 @@ where
             );
             let tokio_listener = tokio::net::TcpListener::from_std(listener)
                 .expect("properly configured TCP listener");
-            let (opened_fd, opened_local_addr) = tokio_listener_identity(&tokio_listener);
             startup_debug::stage(
                 "api.listener.open",
                 format_args!(
-                    "transport=tls fd={opened_fd} local_addr={opened_local_addr} state=open owner=DebugListener stage=from_std"
+                    "transport=tls {} state=open owner=DebugListener stage=from_std",
+                    listener_detail(&tokio_listener)
                 ),
             );
             let result = axum_server::Server::from_listener(DebugListener {
