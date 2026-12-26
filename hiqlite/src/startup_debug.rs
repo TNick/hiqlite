@@ -161,13 +161,13 @@ mod tests {
         assert_eq!(
             record(
                 "api.listener.accept.wake",
-                "transport=tls fd=7 local_addr=127.0.0.1:443 kernel_listen=true outcome=accepted state=open owner=accept_loop"
+                "transport=tls fd=7 local_addr=127.0.0.1:443 kernel_listen=true netns_inode=4026531992 socket_inode=12345 outcome=accepted state=open owner=accept_loop"
             ),
-            "[hiqlite startup] stage=api.listener.accept.wake transport=tls fd=7 local_addr=127.0.0.1:443 kernel_listen=true outcome=accepted state=open owner=accept_loop"
+            "[hiqlite startup] stage=api.listener.accept.wake transport=tls fd=7 local_addr=127.0.0.1:443 kernel_listen=true netns_inode=4026531992 socket_inode=12345 outcome=accepted state=open owner=accept_loop"
         );
         let handoff = record(
             "api.listener.owner",
-            "transport=tls fd=7 local_addr=127.0.0.1:443 kernel_listen=true owner=DebugListener stage=direct_tokio",
+            "transport=tls fd=7 local_addr=127.0.0.1:443 kernel_listen=true netns_inode=4026531992 socket_inode=12345 owner=DebugListener stage=direct_tokio",
         );
         assert!(handoff.contains("fd=7 local_addr=127.0.0.1:443"));
         for forbidden in ["token", "password", "secret", "pem", "private_key"] {

@@ -73,8 +73,32 @@ fn listener_fd<T>(_listener: &T) -> String {
 fn listener_detail(listener: &tokio::net::TcpListener) -> String {
     let (fd, local_addr) = tokio_listener_identity(listener);
     format!(
-        "fd={fd} local_addr={local_addr} kernel_listen={}",
-        listener_kernel_state(listener)
+        "fd={fd} local_addr={local_addr} kernel_listen={} netns_inode={} socket_inode={}",
+        listener_kernel_state(listener),
+        network_namespace_inode(),
+        socket_inode(&fd)
+    )
+}
+
+fn bracketed_inode(value: &str) -> String {
+    value
+        .rsplit_once('[')
+        .and_then(|(_, value)| value.strip_suffix(']'))
+        .filter(|value| !value.is_empty() && value.chars().all(|ch| ch.is_ascii_digit()))
+        .map_or_else(|| "unavailable".to_string(), str::to_string)
+}
+
+fn network_namespace_inode() -> String {
+    std::fs::read_link("/proc/self/ns/net").map_or_else(
+        |_| "unavailable".to_string(),
+        |path| bracketed_inode(&path.to_string_lossy()),
+    )
+}
+
+fn socket_inode(fd: &str) -> String {
+    std::fs::read_link(format!("/proc/self/fd/{fd}")).map_or_else(
+        |_| "unavailable".to_string(),
+        |path| bracketed_inode(&path.to_string_lossy()),
     )
 }
 
@@ -217,7 +241,10 @@ where
 
 #[cfg(test)]
 mod loopback_tests {
-    use super::{DebugAcceptor, DebugListener, listener_kernel_state, tokio_listener_identity};
+    use super::{
+        DebugAcceptor, DebugListener, listener_detail, listener_kernel_state,
+        network_namespace_inode, tokio_listener_identity,
+    };
     use crate::network::tcp_socket::ConfiguredStreamAcceptor;
     use axum::Router;
     use axum::routing::get;
@@ -346,6 +373,15 @@ mod loopback_tests {
 
         assert_eq!(tokio_listener_identity(&debug_listener.inner), identity);
         assert_eq!(listener_kernel_state(&debug_listener.inner), "true");
+        let detail = listener_detail(&debug_listener.inner);
+        assert!(detail.contains("netns_inode="));
+        assert!(detail.contains("socket_inode="));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn daemon_netns_identity_is_available_on_linux() {
+        assert_ne!(network_namespace_inode(), "unavailable");
     }
 }
 
