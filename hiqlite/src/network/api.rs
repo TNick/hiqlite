@@ -140,8 +140,10 @@ pub async fn ready(state: AppStateExt) -> Result<(), Error> {
         }
 
         // to avoid a chicken-and-egg problem, a pristine node 1 should always return ready
-        let is_pristine_node_1 =
-            state.id == 1 && !state.raft_db.raft.is_initialized().await? && secs_since_start > 10;
+        let is_pristine_node_1 = state.id == 1
+            && state.nodes.len() == 1
+            && !state.raft_db.raft.is_initialized().await?
+            && secs_since_start > 10;
 
         if !is_pristine_node_1 {
             if state.raft_db.is_raft_stopped.load(Ordering::Relaxed) {
@@ -157,6 +159,7 @@ pub async fn ready(state: AppStateExt) -> Result<(), Error> {
                 &view.membership,
                 "sqlite",
             )?;
+            ensure_full_voter_membership(&state, &view.membership, "sqlite")?;
 
             if view.leader_id.is_none() && (state.id != 1 || secs_since_start < 10) {
                 warn!("sqlite raft leader vote in progress - secs_since_start: {secs_since_start}");
@@ -177,6 +180,7 @@ pub async fn ready(state: AppStateExt) -> Result<(), Error> {
         }
 
         let is_pristine_node_1 = state.id == 1
+            && state.nodes.len() == 1
             && !state.raft_cache.raft.is_initialized().await?
             && secs_since_start > 10;
 
@@ -194,6 +198,7 @@ pub async fn ready(state: AppStateExt) -> Result<(), Error> {
                 &view.membership,
                 "cache",
             )?;
+            ensure_full_voter_membership(&state, &view.membership, "cache")?;
 
             if view.leader_id.is_none() && (state.id != 1 || secs_since_start < 10) {
                 warn!("cache raft leader vote in progress - secs_since_start: {secs_since_start}");
@@ -205,6 +210,77 @@ pub async fn ready(state: AppStateExt) -> Result<(), Error> {
     }
 
     Ok(())
+}
+
+/// A multi-node process is not ready for failover until every configured voter is in the
+/// committed membership.  The API listener is already live before this check, so joiners can
+/// still complete authenticated formation while `/ready` remains a truthful 503.  In particular,
+/// node 1 must not advertise readiness while it is still the sole voter: killing it at that point
+/// leaves the surviving joiners without quorum and turns an in-flight learner RPC into a dead
+/// leader redirect.
+fn ensure_full_voter_membership(
+    state: &AppStateExt,
+    membership: &WireMembership,
+    raft_label: &'static str,
+) -> Result<(), Error> {
+    let expected = expected_voter_count(&state.nodes, &state.markers);
+    let actual = membership.voter_ids().count();
+    if !has_full_voter_membership(expected, actual) {
+        warn!(
+            raft = raft_label,
+            expected, actual, "cluster membership is not fully formed"
+        );
+        return Err(Error::Unavailable(
+            format!("{raft_label} cluster membership is still forming").into(),
+        ));
+    }
+    Ok(())
+}
+
+fn expected_voter_count(nodes: &[crate::Node], markers: &crate::NodeMarkers) -> usize {
+    nodes
+        .iter()
+        .filter(|node| markers.get(node.id) != Some(crate::NodeMarker::LearnerOnly))
+        .count()
+}
+
+const fn has_full_voter_membership(expected: usize, actual: usize) -> bool {
+    actual >= expected
+}
+
+#[cfg(test)]
+mod readiness_tests {
+    use super::{expected_voter_count, has_full_voter_membership};
+    use crate::{Node, NodeMarker, NodeMarkers};
+
+    #[test]
+    fn readiness_requires_all_configured_voters_but_excludes_learner_only_nodes() {
+        let nodes = vec![
+            Node {
+                id: 1,
+                addr_raft: "127.0.0.1:1".into(),
+                addr_api: "127.0.0.1:2".into(),
+            },
+            Node {
+                id: 2,
+                addr_raft: "127.0.0.1:3".into(),
+                addr_api: "127.0.0.1:4".into(),
+            },
+            Node {
+                id: 3,
+                addr_raft: "127.0.0.1:5".into(),
+                addr_api: "127.0.0.1:6".into(),
+            },
+        ];
+        let mut markers = NodeMarkers::new();
+        markers.insert(3, NodeMarker::LearnerOnly);
+
+        assert_eq!(expected_voter_count(&nodes, &NodeMarkers::new()), 3);
+        assert_eq!(expected_voter_count(&nodes, &markers), 2);
+        assert!(!has_full_voter_membership(3, 1));
+        assert!(has_full_voter_membership(3, 3));
+        assert!(has_full_voter_membership(2, 2));
+    }
 }
 
 /// Readiness of this node inside one Raft group.  Every "not yet" here is a node that cannot
@@ -625,6 +701,7 @@ pub async fn stream(
     Path(raft_type): Path<RaftType>,
     ws: upgrade::IncomingUpgrade,
 ) -> Result<impl IntoResponse, Error> {
+    ensure_external_stream_membership(&state, &raft_type)?;
     let (response, socket) = ws.upgrade()?;
     debug!("New Raft Stream for {:?}", raft_type);
 
@@ -658,6 +735,29 @@ pub async fn stream(
     });
 
     Ok(response)
+}
+
+fn ensure_external_stream_membership(
+    state: &AppStateExt,
+    raft_type: &RaftType,
+) -> Result<(), Error> {
+    if state.nodes.len() <= 1 {
+        return Ok(());
+    }
+
+    match raft_type {
+        #[cfg(feature = "sqlite")]
+        RaftType::Sqlite => {
+            let view = get_raft_view(state, raft_type)?;
+            ensure_full_voter_membership(state, &view.membership, "sqlite")
+        }
+        #[cfg(feature = "cache")]
+        RaftType::Cache => {
+            let view = get_raft_view(state, raft_type)?;
+            ensure_full_voter_membership(state, &view.membership, "cache")
+        }
+        RaftType::Unknown => Ok(()),
+    }
 }
 
 #[derive(Debug, Serialize, Deserialize, Encode, Decode)]

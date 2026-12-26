@@ -2,8 +2,7 @@ use crate::app_state::{AppState, RaftType};
 use crate::helpers::{deserialize_serde, serialize};
 use crate::network::WireMetrics;
 use crate::network::management::{ClusterLeaveReq, LearnerReq};
-use crate::{Error, Node, NodeConfig, NodeId, helpers};
-use openraft::Membership;
+use crate::{Error, Node, NodeConfig, helpers};
 use openraft::type_config::async_runtime::watch::WatchReceiver;
 use std::fmt::Write;
 use std::sync::Arc;
@@ -21,11 +20,14 @@ use crate::store::state_machine::memory::TypeConfigCache;
 #[cfg(feature = "cache")]
 use crate::store::state_machine::memory::state_machine::StateMachineMemory;
 
-use crate::http_client::build_http_client;
+use crate::http_client::build_http_client_with_root;
+use crate::startup_debug;
 #[cfg(any(feature = "cache", feature = "sqlite"))]
 use std::collections::BTreeMap;
 use std::env;
-use std::sync::atomic::Ordering;
+use std::error::Error as _;
+use std::io;
+use std::sync::atomic::{AtomicUsize, Ordering};
 #[cfg(any(feature = "cache", feature = "sqlite"))]
 use tracing::info;
 
@@ -97,22 +99,43 @@ pub async fn init_pristine_node_1_db(
 ) -> Result<(), Error> {
     let node_id = node_config.node_id;
     if node_id == 1 {
+        startup_debug::stage("init.sqlite.pristine.entry", "node=1");
         let this_node = get_this_node(node_id, &node_config.nodes)?;
 
+        startup_debug::stage("init.sqlite.pristine.is_initialized.entry", "node=1");
         if is_initialized_timeout_sqlite(node_id, raft).await? {
+            startup_debug::stage(
+                "init.sqlite.pristine.is_initialized.exit",
+                "node=1 result=true",
+            );
             info!("node 1 raft is already initialized");
             return Ok(());
         }
+        startup_debug::stage(
+            "init.sqlite.pristine.is_initialized.exit",
+            "node=1 result=false",
+        );
 
-        if should_node_1_skip_init(&RaftType::Sqlite, &InitCheck::new(node_config)).await? {
+        startup_debug::stage("init.sqlite.pristine.discovery.entry", "node=1");
+        if should_node_1_skip_init(&RaftType::Sqlite, &InitCheck::new(node_config)?).await? {
+            startup_debug::stage("init.sqlite.pristine.discovery.exit", "node=1 result=skip");
             info!("node 1 (DB) should skip its own init - found existing cluster on remotes");
             return Ok(());
         }
+        startup_debug::stage(
+            "init.sqlite.pristine.discovery.exit",
+            "node=1 result=initialize",
+        );
 
         info!("initializing pristine node 1 raft");
         let mut nodes_set = BTreeMap::new();
         nodes_set.insert(this_node.id, this_node);
+        startup_debug::stage("init.sqlite.pristine.raft_initialize.entry", "node=1");
         raft.initialize(nodes_set).await?;
+        startup_debug::stage(
+            "init.sqlite.pristine.raft_initialize.exit",
+            "node=1 result=ok",
+        );
     }
 
     Ok(())
@@ -134,7 +157,7 @@ pub async fn init_pristine_node_1_cache(
             return Ok(());
         }
 
-        if should_node_1_skip_init(&RaftType::Cache, &InitCheck::new(node_config)).await? {
+        if should_node_1_skip_init(&RaftType::Cache, &InitCheck::new(node_config)?).await? {
             info!("node 1 (cache) should skip its own init - found existing cluster on remotes");
             return Ok(());
         }
@@ -165,6 +188,10 @@ fn get_this_node(this_node: u64, nodes: &[Node]) -> Result<Node, Error> {
 /// which `/ready` reports a pristine node 1 as ready.
 const ALL_UNREACHABLE_ROUNDS: u32 = 10;
 
+/// Bound formation retries so a missing leader, bad identity, or refused join becomes a startup
+/// error with the last observed cause instead of an infinite silent loop.
+const FORMATION_JOIN_MAX_ROUNDS: u32 = 120;
+
 /// What [`should_node_1_skip_init`] needs from the [`NodeConfig`].
 pub(crate) struct InitCheck<'a> {
     pub nodes: &'a [Node],
@@ -173,12 +200,16 @@ pub(crate) struct InitCheck<'a> {
     pub tls_no_verify: bool,
     /// [`NodeConfig::init_require_peers`]
     pub require_peers: bool,
+    /// Custom root CA PEM (if any), so membership HTTP calls verify against the same anchor.
+    pub root_ca_pem: Option<&'a [u8]>,
+    /// Client certificate and key PEM for mTLS management calls.
+    pub client_identity_pem: Option<Vec<u8>>,
 }
 
 #[cfg(any(feature = "cache", feature = "sqlite"))]
 impl<'a> InitCheck<'a> {
-    fn new(node_config: &'a NodeConfig) -> Self {
-        Self {
+    fn new(node_config: &'a NodeConfig) -> Result<Self, Error> {
+        Ok(Self {
             nodes: &node_config.nodes,
             secret_api: &node_config.secret_api,
             tls: node_config.tls_api.is_some(),
@@ -187,7 +218,14 @@ impl<'a> InitCheck<'a> {
                 .as_ref()
                 .is_some_and(|c| c.danger_tls_no_verify()),
             require_peers: node_config.init_require_peers,
-        }
+            root_ca_pem: node_config.tls_api.as_ref().and_then(|c| c.root_ca_pem()),
+            client_identity_pem: node_config
+                .tls_api
+                .as_ref()
+                .map(|c| c.client_identity_pem())
+                .transpose()?
+                .flatten(),
+        })
     }
 }
 
@@ -203,6 +241,9 @@ enum PeerAnswer {
     /// The remote answered, but not with one of the above, e.g. a wrong secret or an initialized
     /// node whose Raft is not running yet. It proves nothing either way.
     Inconclusive,
+    /// The remote rejected the authenticated management request. This is not a transient
+    /// uninitialized peer and must not be hidden by trying another node.
+    Unauthorized,
 }
 
 /// The outcome of one round of asking every remote.
@@ -248,45 +289,203 @@ fn decide_init_round(answers: &[PeerAnswer]) -> InitRound {
 }
 
 /// Asks one remote for its membership.
+const MEMBERSHIP_DEBUG_MAX: usize = 256;
+static MEMBERSHIP_DEBUG_COUNT: AtomicUsize = AtomicUsize::new(0);
+
+/// Emit bounded, secret-free discovery diagnostics when explicitly requested by the operator.
+/// This is intentionally stderr-based so a daemon process captures it even when its tracing
+/// filter excludes debug records. URLs contain only configured peer addresses; response bodies and
+/// bearer material are never printed.
+fn debug_membership_probe(message: impl std::fmt::Display) {
+    if should_emit_membership_debug(std::env::var_os("HQL_DEBUG_MEMBERSHIP_DISCOVERY").is_some()) {
+        eprintln!("[hiqlite membership-discovery] {message}");
+    }
+}
+
+fn should_emit_membership_debug(enabled: bool) -> bool {
+    if !enabled {
+        return false;
+    }
+
+    let mut count = MEMBERSHIP_DEBUG_COUNT.load(Ordering::Relaxed);
+    loop {
+        if count >= MEMBERSHIP_DEBUG_MAX {
+            return false;
+        }
+        match MEMBERSHIP_DEBUG_COUNT.compare_exchange_weak(
+            count,
+            count + 1,
+            Ordering::Relaxed,
+            Ordering::Relaxed,
+        ) {
+            Ok(_) => return true,
+            Err(updated) => count = updated,
+        }
+    }
+}
+
+fn membership_transport_error_label(error: &reqwest::Error) -> &'static str {
+    let mut tls = false;
+    let mut io_kind = None;
+    let mut source = error.source();
+    while let Some(cause) = source {
+        if cause.downcast_ref::<rustls::Error>().is_some() {
+            tls = true;
+        }
+        if let Some(io_error) = cause.downcast_ref::<io::Error>() {
+            io_kind = Some(io_error.kind());
+        }
+        source = cause.source();
+    }
+    membership_transport_label(error.is_timeout(), error.is_connect(), tls, io_kind)
+}
+
+fn membership_transport_label(
+    is_timeout: bool,
+    is_connect: bool,
+    has_tls_source: bool,
+    io_kind: Option<io::ErrorKind>,
+) -> &'static str {
+    if is_timeout {
+        return "connect_timeout";
+    }
+    if !is_connect {
+        return "unknown";
+    }
+    if has_tls_source {
+        return "tls";
+    }
+    match io_kind {
+        Some(io::ErrorKind::ConnectionRefused) => "connect_refused",
+        Some(io::ErrorKind::TimedOut) => "connect_timeout",
+        _ => "connect",
+    }
+}
+
+fn membership_error_label(error: &Error) -> &'static str {
+    match error {
+        Error::Config(_) => "config",
+        Error::RaftNotInitialized => "not_initialized",
+        Error::Unauthorized(_) => "unauthorized",
+        Error::Unavailable(_) => "unavailable",
+        _ => "other",
+    }
+}
+
 async fn ask_peer_membership(client: &reqwest::Client, url: &str, secret_api: &str) -> PeerAnswer {
     let resp = match client.get(url).bearer_auth(secret_api).send().await {
         Ok(resp) => resp,
         Err(err) => {
-            debug!("Error sending membership request to {url}: {err}");
+            let error_source = membership_transport_error_label(&err);
+            debug_membership_probe(format_args!("url={url} error_source={error_source}"));
+            debug!("Error sending membership request to {url}: source={error_source}");
             return PeerAnswer::Unreachable;
         }
     };
 
     let status = resp.status();
+    if status.is_success() {
+        debug_membership_probe(format_args!(
+            "url={url} status={status} classification=initialized"
+        ));
+        // The endpoint's successful response is already the authenticated proof we need:
+        // `get_membership` validates the bearer secret, requires an initialized/running Raft,
+        // and refuses an empty membership before returning 200. Do not couple formation to a
+        // second client-side decode of openraft's response representation; that decode can reject
+        // an otherwise valid initialized peer when the wire codec or content negotiation differs.
+        return PeerAnswer::Initialized;
+    }
+
     let Ok(body) = resp.bytes().await else {
+        debug_membership_probe(format_args!(
+            "url={url} status={status} body_error=read_failed"
+        ));
         return PeerAnswer::Inconclusive;
     };
 
-    if status.is_success() {
-        return match deserialize_serde::<Membership<NodeId, Node>>(body.as_ref()) {
-            Ok(membership) if membership.nodes().count() > 0 => PeerAnswer::Initialized,
-            Ok(_) => {
-                error!("{url} is initialized but has no configured members");
-                PeerAnswer::Inconclusive
-            }
-            Err(err) => {
-                error!("Cannot deserialize the membership from {url}: {err}");
-                PeerAnswer::Inconclusive
-            }
-        };
+    if status == reqwest::StatusCode::UNAUTHORIZED || status == reqwest::StatusCode::FORBIDDEN {
+        debug_membership_probe(format_args!(
+            "url={url} status={status} classification=unauthorized"
+        ));
+        return PeerAnswer::Unauthorized;
     }
 
     match serde_json::from_slice::<Error>(&body) {
-        Ok(Error::RaftNotInitialized) => PeerAnswer::NotInitialized,
+        Ok(Error::RaftNotInitialized) => {
+            debug_membership_probe(format_args!(
+                "url={url} status={status} classification=not_initialized"
+            ));
+            PeerAnswer::NotInitialized
+        }
+        Ok(Error::Unauthorized(_)) => {
+            debug_membership_probe(format_args!(
+                "url={url} status={status} classification=unauthorized"
+            ));
+            PeerAnswer::Unauthorized
+        }
         Ok(err) => {
-            warn!("Membership check on {url} answered {status}: {err}");
+            let error_label = membership_error_label(&err);
+            debug_membership_probe(format_args!(
+                "url={url} status={status} classification=inconclusive error={error_label}"
+            ));
+            warn!("Membership check on {url} answered {status}: error={error_label}");
             PeerAnswer::Inconclusive
         }
         Err(_) => {
+            debug_membership_probe(format_args!(
+                "url={url} status={status} classification=inconclusive body=unknown"
+            ));
             warn!("Membership check on {url} answered {status} with an unknown body");
             PeerAnswer::Inconclusive
         }
     }
+}
+
+/// Return only peers that prove they already have an initialized Raft membership.
+///
+/// A pristine peer is expected during concurrent or staggered startup: it cannot accept a join
+/// until it has joined the initialized cluster itself. It is therefore deliberately excluded from
+/// the POST candidates. Authentication failures are different: silently skipping one would hide a
+/// broken mTLS/API identity and could make formation appear to fail as a leader problem.
+async fn initialized_join_peers(
+    state: &Arc<AppState>,
+    raft_type: &RaftType,
+    client: &reqwest::Client,
+    scheme: &str,
+    this_node: u64,
+    nodes: &[Node],
+) -> Result<Vec<u64>, Error> {
+    let mut initialized = Vec::new();
+    for node in nodes {
+        if node.id == this_node {
+            continue;
+        }
+        let url = format!(
+            "{}://{}/cluster/membership/{}",
+            scheme,
+            node.addr_api,
+            raft_type.as_str()
+        );
+        match ask_peer_membership(client, &url, &state.secret_api).await {
+            PeerAnswer::Initialized => initialized.push(node.id),
+            PeerAnswer::NotInitialized => {
+                debug!(node = node.id, "join discovery skipped pristine peer");
+            }
+            PeerAnswer::Unreachable | PeerAnswer::Inconclusive => {
+                debug!(node = node.id, "join discovery found no usable membership");
+            }
+            PeerAnswer::Unauthorized => {
+                return Err(Error::Unauthorized(
+                    format!(
+                        "Peer {} rejected authenticated membership discovery",
+                        node.id
+                    )
+                    .into(),
+                ));
+            }
+        }
+    }
+    Ok(initialized)
 }
 
 /// Decides whether a node 1 without any Raft state must skip its own `initialize()`, because the
@@ -313,12 +512,15 @@ async fn should_node_1_skip_init(
         tls,
         tls_no_verify,
         require_peers,
+        root_ca_pem,
+        ref client_identity_pem,
     } = *check;
     if nodes.len() < 2 {
         return Ok(false);
     }
 
-    let client = build_http_client(tls_no_verify);
+    let client =
+        build_http_client_with_root(tls_no_verify, root_ca_pem, client_identity_pem.as_deref())?;
     let scheme = if tls { "https" } else { "http" };
     let remotes = nodes
         .iter()
@@ -401,8 +603,19 @@ pub async fn become_cluster_member(
     nodes: &[Node],
     tls: bool,
     tls_no_verify: bool,
+    root_ca_pem: Option<&[u8]>,
+    client_identity_pem: Option<&[u8]>,
 ) -> Result<(), Error> {
+    let raft_label = raft_type.as_str();
+    startup_debug::stage(
+        "init.member.is_initialized.entry",
+        format_args!("node={this_node} raft={raft_label}"),
+    );
     if helpers::is_raft_initialized(&state, raft_type).await? {
+        startup_debug::stage(
+            "init.member.is_initialized.exit",
+            format_args!("node={this_node} raft={raft_label} result=true"),
+        );
         info!(
             "Node {}: {} Raft is already initialized - skipping become_cluster_member()",
             state.id,
@@ -414,7 +627,8 @@ pub async fn become_cluster_member(
         // Only makes sense for actual HA deployments.
         if nodes.len() > 1 {
             time::sleep(Duration::from_secs(1)).await;
-            let mut metrics = helpers::get_raft_view(&state, raft_type)?;
+            let mut metrics =
+                helpers::get_raft_view_off_runtime(state.clone(), raft_type.clone()).await?;
             info!("Waiting for Raft Leader");
             for _ in 0..5 {
                 // Make sure that this node is not the current leader,
@@ -426,14 +640,19 @@ pub async fn become_cluster_member(
                     break;
                 }
                 time::sleep(Duration::from_millis(1000)).await;
-                metrics = helpers::get_raft_view(&state, raft_type)?;
+                metrics =
+                    helpers::get_raft_view_off_runtime(state.clone(), raft_type.clone()).await?;
             }
         }
 
         return Ok(());
     }
+    startup_debug::stage(
+        "init.member.is_initialized.exit",
+        format_args!("node={this_node} raft={raft_label} result=false"),
+    );
 
-    let client = build_http_client(tls_no_verify);
+    let client = build_http_client_with_root(tls_no_verify, root_ca_pem, client_identity_pem)?;
     let scheme = if tls { "https" } else { "http" };
 
     // It is possible that this node is un-initialized while still being a member on a remote
@@ -441,12 +660,26 @@ pub async fn become_cluster_member(
     // already.
     // We will only get here, if a Raft membership state does not exist! Therefore, we want to
     // make sure we start clean again and that the remote cluster is clean as well.
-    if is_remote_cluster_member(&state, raft_type, &client, scheme, this_node, nodes).await {
+    startup_debug::stage(
+        "init.member.remote_check.entry",
+        format_args!("node={this_node} raft={raft_label}"),
+    );
+    let remote_member =
+        is_remote_cluster_member(&state, raft_type, &client, scheme, this_node, nodes).await;
+    startup_debug::stage(
+        "init.member.remote_check.exit",
+        format_args!("node={this_node} raft={raft_label} result={remote_member}"),
+    );
+    if remote_member {
         leave_remote_cluster(
             &state, raft_type, &client, scheme, this_node, nodes, 10, false,
         )
         .await?;
     }
+    startup_debug::stage(
+        "init.member.set_running",
+        format_args!("node={this_node} raft={raft_label}"),
+    );
     set_raft_running(&state, raft_type);
 
     let this_node = get_this_node(this_node, nodes)?;
@@ -461,6 +694,13 @@ pub async fn become_cluster_member(
         state.id,
         raft_type.as_str()
     );
+    startup_debug::stage(
+        "init.member.try_become.entry",
+        format_args!(
+            "node={} raft={} suffix=add_learner",
+            this_node.id, raft_label
+        ),
+    );
     let skip = try_become(
         &state,
         raft_type,
@@ -473,6 +713,13 @@ pub async fn become_cluster_member(
         true,
     )
     .await?;
+    startup_debug::stage(
+        "init.member.try_become.exit",
+        format_args!(
+            "node={} raft={} suffix=add_learner result={skip:?}",
+            this_node.id, raft_label
+        ),
+    );
     // TODO check if this is still possible with the addition of "leave before proceed"
     if skip == SkipBecome::Yes {
         info!(
@@ -492,13 +739,14 @@ pub async fn become_cluster_member(
     // membership modification, we can get into a deadlock situation on the leader.
     // We want to wait until we are a commited Raft learner.
     {
-        let mut metrics = helpers::get_raft_view(&state, raft_type)?;
+        let mut metrics =
+            helpers::get_raft_view_off_runtime(state.clone(), raft_type.clone()).await?;
 
         let mut are_we_learner = metrics.membership.nodes().any(|(id, _)| *id == state.id);
         while !are_we_learner {
             info!("Waiting until we are a replicated Raft Learner ...",);
             time::sleep(Duration::from_secs(1)).await;
-            metrics = helpers::get_raft_view(&state, raft_type)?;
+            metrics = helpers::get_raft_view_off_runtime(state.clone(), raft_type.clone()).await?;
             are_we_learner = metrics.membership.nodes().any(|(id, _)| *id == state.id);
         }
         info!(
@@ -540,7 +788,8 @@ pub async fn become_cluster_member(
     );
 
     {
-        let mut metrics = helpers::get_raft_view(&state, raft_type)?;
+        let mut metrics =
+            helpers::get_raft_view_off_runtime(state.clone(), raft_type.clone()).await?;
 
         // To smooth out startups, wait until this node has replicated its
         // own voter state logs.
@@ -548,7 +797,7 @@ pub async fn become_cluster_member(
         while !are_we_voter {
             info!("Waiting until we are a replicated Raft Voter ...",);
             time::sleep(Duration::from_secs(1)).await;
-            metrics = helpers::get_raft_view(&state, raft_type)?;
+            metrics = helpers::get_raft_view_off_runtime(state.clone(), raft_type.clone()).await?;
             are_we_voter = metrics.membership.voter_ids().any(|id| id == state.id);
         }
         info!(
@@ -574,6 +823,9 @@ async fn try_become(
     check_init: bool,
 ) -> Result<SkipBecome, Error> {
     let mut url = String::with_capacity(48);
+    let mut rounds = 0;
+    let mut last_refusal = String::from("no remote response");
+    let mut known_initialized = Vec::new();
     loop {
         // maybe we are initialized in the meantime
         if check_init && helpers::is_raft_initialized(state, raft_type).await? {
@@ -584,9 +836,40 @@ async fn try_become(
             return Ok(SkipBecome::Yes);
         }
 
+        // Only send a join request to a peer that has proved it already owns initialized
+        // membership. A pristine peer answers "Raft is not initialized" by design; treating that
+        // as a hard refusal creates a mutual deadlock when nodes 2 and 3 start together. The
+        // discovery request uses the same authenticated HTTP client, so an auth failure remains a
+        // hard error and no TLS or bearer check is bypassed.
+        let discovered_peers =
+            initialized_join_peers(state, raft_type, client, scheme, this_node, nodes).await?;
+        if !discovered_peers.is_empty() {
+            known_initialized = discovered_peers;
+        }
+        if known_initialized.is_empty() {
+            last_refusal = String::from("no authenticated initialized peer discovered");
+            time::sleep(Duration::from_millis(500)).await;
+            rounds += 1;
+            if rounds >= FORMATION_JOIN_MAX_ROUNDS {
+                let message = format!(
+                    "Raft {raft_type:?} formation failed after {rounds} rounds; last join refusal: {last_refusal}"
+                );
+                error!(node = this_node, raft = raft_type.as_str(), "{message}");
+                return Err(Error::Connect(message));
+            }
+            continue;
+        }
+
         for node in nodes {
             if node.id == this_node {
                 debug!("Skipping 'this' node");
+                continue;
+            }
+            if !known_initialized.contains(&node.id) {
+                debug!(
+                    node = node.id,
+                    "Skipping peer without initialized membership"
+                );
                 continue;
             }
 
@@ -619,6 +902,7 @@ async fn try_become(
                     let body = match resp.bytes().await {
                         Ok(body) => body,
                         Err(err) => {
+                            last_refusal = format!("node {} response body: {err}", node.id);
                             error!(
                                 "Cannot read response body from remote Node {}: {}",
                                 node.id, err
@@ -632,6 +916,11 @@ async fn try_become(
                     // non-JSON error body (e.g. an HTML 502) - log it and try the next node
                     // instead of aborting the whole join.
                     let Ok(err_body) = serde_json::from_slice::<Error>(&body) else {
+                        last_refusal = format!(
+                            "node {} non-JSON HTTP refusal: {}",
+                            node.id,
+                            String::from_utf8_lossy(&body)
+                        );
                         error!(
                             "Cannot deserialize JSON error from remote Node {} (is a load \
                              balancer or proxy in front of the API port?): {}",
@@ -661,7 +950,11 @@ async fn try_become(
                         if leader_id == this_node {
                             if !helpers::is_raft_initialized(state, raft_type).await? {
                                 let leader = helpers::get_raft_leader(state, raft_type).await;
-                                let metrics = helpers::get_raft_view(state, raft_type)?;
+                                let metrics = helpers::get_raft_view_off_runtime(
+                                    state.clone(),
+                                    raft_type.clone(),
+                                )
+                                .await?;
 
                                 panic!(
                                     r"
@@ -685,6 +978,7 @@ async fn try_become(
                             return Ok(SkipBecome::Yes);
                         }
                     } else {
+                        last_refusal = format!("node {} refused join: {err_body}", node.id);
                         error!(
                             "Node {} become '{}' member on remote ({}): {}",
                             this_node,
@@ -697,11 +991,21 @@ async fn try_become(
                     time::sleep(Duration::from_millis(500)).await;
                 }
                 Err(err) => {
+                    last_refusal = format!("node {} transport error: {err}", node.id);
                     error!("Node connection error: {}", err);
 
                     time::sleep(Duration::from_millis(500)).await;
                 }
             }
+        }
+
+        rounds += 1;
+        if rounds >= FORMATION_JOIN_MAX_ROUNDS {
+            let message = format!(
+                "Raft {raft_type:?} formation failed after {rounds} rounds; last join refusal: {last_refusal}"
+            );
+            error!(node = this_node, raft = raft_type.as_str(), "{message}");
+            return Err(Error::Connect(message));
         }
     }
 }
@@ -1104,7 +1408,7 @@ fn log_no_membership_error() {
 #[cfg(test)]
 mod decide_tests {
     use super::{InitRound, PeerAnswer, decide_init_round};
-    use PeerAnswer::{Inconclusive, Initialized, NotInitialized, Unreachable};
+    use PeerAnswer::{Inconclusive, Initialized, NotInitialized, Unauthorized, Unreachable};
 
     #[test]
     fn any_initialized_remote_means_join() {
@@ -1157,6 +1461,18 @@ mod decide_tests {
         );
         assert_eq!(
             decide_init_round(&[Inconclusive, Unreachable]),
+            InitRound::Wait
+        );
+    }
+
+    #[test]
+    fn authentication_refusal_never_counts_as_pristine() {
+        assert_eq!(
+            decide_init_round(&[Unauthorized, NotInitialized]),
+            InitRound::Wait
+        );
+        assert_eq!(
+            decide_init_round(&[Unauthorized, Unauthorized]),
             InitRound::Wait
         );
     }
@@ -1258,6 +1574,8 @@ mod tests {
             tls: false,
             tls_no_verify: false,
             require_peers,
+            root_ca_pem: None,
+            client_identity_pem: None,
         };
         time::timeout(within, should_node_1_skip_init(&RaftType::Sqlite, &check))
             .await
@@ -1273,6 +1591,88 @@ mod tests {
             node(3, initialized_remote().await),
         ];
         assert_eq!(skip_init(&nodes, Duration::from_secs(10)).await, Some(true));
+    }
+
+    #[tokio::test]
+    async fn successful_authenticated_membership_does_not_require_client_decode() {
+        let initialized = serve(Router::new().route(
+            "/cluster/membership/sqlite",
+            get(|| async { (StatusCode::OK, "initialized-peer").into_response() }),
+        ))
+        .await;
+        let nodes = [node(1, closed_addr().await), node(2, initialized)];
+
+        assert_eq!(
+            skip_init(&nodes, Duration::from_secs(10)).await,
+            Some(true),
+            "the authenticated success status is the membership proof"
+        );
+    }
+
+    #[test]
+    fn membership_debug_error_label_discards_peer_text() {
+        let err = Error::Config(
+            "peer-controlled text must never appear in bounded discovery diagnostics".into(),
+        );
+        assert_eq!(membership_error_label(&err), "config");
+    }
+
+    #[test]
+    fn membership_transport_categories_are_fixed_and_safe() {
+        assert_eq!(
+            membership_transport_label(false, true, false, Some(io::ErrorKind::ConnectionRefused)),
+            "connect_refused"
+        );
+        assert_eq!(
+            membership_transport_label(true, true, false, Some(io::ErrorKind::TimedOut)),
+            "connect_timeout"
+        );
+        assert_eq!(membership_transport_label(false, true, true, None), "tls");
+        assert_eq!(
+            membership_transport_label(false, false, false, None),
+            "unknown"
+        );
+    }
+
+    #[test]
+    fn membership_debug_gate_and_cap_are_enforced() {
+        MEMBERSHIP_DEBUG_COUNT.store(0, Ordering::Relaxed);
+        assert!(!should_emit_membership_debug(false));
+        assert_eq!(MEMBERSHIP_DEBUG_COUNT.load(Ordering::Relaxed), 0);
+        for _ in 0..(MEMBERSHIP_DEBUG_MAX + 32) {
+            let _ = should_emit_membership_debug(true);
+        }
+        assert_eq!(
+            MEMBERSHIP_DEBUG_COUNT.load(Ordering::Relaxed),
+            MEMBERSHIP_DEBUG_MAX
+        );
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn blocking_metric_read_does_not_starve_membership_handler() {
+        let (started_tx, started_rx) = tokio::sync::oneshot::channel();
+        let (handler_done_tx, handler_done_rx) = std::sync::mpsc::channel();
+        let metric_read = tokio::spawn(crate::helpers::run_off_runtime(move || {
+            started_tx
+                .send(())
+                .map_err(|()| Error::Error("metric read start receiver dropped".into()))?;
+            handler_done_rx
+                .recv_timeout(Duration::from_millis(250))
+                .map_err(|_| Error::Error("membership handler did not run".into()))?;
+            Ok(())
+        }));
+        let handler = tokio::spawn(async move {
+            started_rx
+                .await
+                .expect("metric read should start before the handler responds");
+            handler_done_tx
+                .send(())
+                .expect("metric read should still be waiting for the handler");
+            "membership-handler-ran"
+        });
+
+        assert_eq!(handler.await.unwrap(), "membership-handler-ran");
+        metric_read.await.unwrap().unwrap();
     }
 
     #[tokio::test]

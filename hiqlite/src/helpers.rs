@@ -269,6 +269,25 @@ pub(crate) fn get_raft_view(
     }
 }
 
+/// Read the watch-backed metrics without ever blocking a Tokio worker thread. `borrow_watched`
+/// may wait for `RaftCore` to release its watch lock; startup and HTTP handlers must not let that
+/// synchronous wait starve the executor that would otherwise make `RaftCore` or the handler run.
+pub(crate) async fn get_raft_view_off_runtime(
+    state: Arc<AppState>,
+    raft_type: RaftType,
+) -> Result<RaftView, Error> {
+    run_off_runtime(move || get_raft_view(&state, &raft_type)).await
+}
+
+/// Run a synchronous read that may wait on a lock without starving the async executor.
+pub(crate) async fn run_off_runtime<T, F>(work: F) -> Result<T, Error>
+where
+    T: Send + 'static,
+    F: FnOnce() -> Result<T, Error> + Send + 'static,
+{
+    tokio::task::spawn_blocking(work).await?
+}
+
 /// Hand leadership over to the most up-to-date voter before we shut down, so the cluster doesn't
 /// have to wait for an election. `deadline` is the shared handover budget of a shutdown
 /// ([`shutdown_transfer_deadline`]), not this group's own timeout.
