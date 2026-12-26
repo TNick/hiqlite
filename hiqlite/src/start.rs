@@ -73,11 +73,60 @@ fn listener_fd<T>(_listener: &T) -> String {
 fn listener_detail(listener: &tokio::net::TcpListener) -> String {
     let (fd, local_addr) = tokio_listener_identity(listener);
     format!(
-        "fd={fd} local_addr={local_addr} kernel_listen={} netns_inode={} socket_inode={}",
+        "fd={fd} local_addr={local_addr} kernel_listen={} netns_inode={} socket_inode={} {}",
         listener_kernel_state(listener),
         network_namespace_inode(),
-        socket_inode(&fd)
+        socket_inode(&fd),
+        proc_tcp_detail(&local_addr)
     )
+}
+
+fn accepted_stream_detail(stream: &tokio::net::TcpStream) -> String {
+    let fd = listener_fd(stream);
+    let local_addr = stream
+        .local_addr()
+        .map_or_else(|_| "unavailable".to_string(), |addr| addr.to_string());
+    let peer_addr = stream
+        .peer_addr()
+        .map_or_else(|_| "unavailable".to_string(), |addr| addr.to_string());
+    format!(
+        "fd={fd} local_addr={local_addr} peer_addr={peer_addr} stream_kernel_listen={} netns_inode={} socket_inode={} {}",
+        stream_kernel_state(stream),
+        network_namespace_inode(),
+        socket_inode(&fd),
+        proc_tcp_detail(&local_addr)
+    )
+}
+
+fn proc_tcp_detail(local_addr: &str) -> String {
+    let Ok(SocketAddr::V4(addr)) = SocketAddr::from_str(local_addr) else {
+        return "proc_tcp_rows=unavailable proc_tcp_listen=unavailable".to_string();
+    };
+    let octets = addr.ip().octets();
+    let target = format!(
+        "{:02X}{:02X}{:02X}{:02X}:{:04X}",
+        octets[3],
+        octets[2],
+        octets[1],
+        octets[0],
+        addr.port()
+    );
+    let Ok(contents) = std::fs::read_to_string("/proc/self/net/tcp") else {
+        return "proc_tcp_rows=unavailable proc_tcp_listen=unavailable".to_string();
+    };
+
+    let (rows, listen) = contents
+        .lines()
+        .skip(1)
+        .filter_map(|line| {
+            let fields: Vec<_> = line.split_whitespace().collect();
+            (fields.len() > 3 && fields[1].eq_ignore_ascii_case(&target)).then_some(fields[3])
+        })
+        .fold((0usize, 0usize), |(rows, listen), state| {
+            (rows + 1, listen + usize::from(state == "0A"))
+        });
+
+    format!("proc_tcp_rows={rows} proc_tcp_listen={listen}")
 }
 
 fn bracketed_inode(value: &str) -> String {
@@ -133,6 +182,40 @@ fn listener_kernel_state(listener: &tokio::net::TcpListener) -> &'static str {
     )
 )))]
 fn listener_kernel_state(_listener: &tokio::net::TcpListener) -> &'static str {
+    "unsupported"
+}
+
+#[cfg(all(
+    unix,
+    any(
+        target_os = "aix",
+        target_os = "android",
+        target_os = "freebsd",
+        target_os = "fuchsia",
+        target_os = "linux",
+        target_os = "cygwin",
+    )
+))]
+fn stream_kernel_state(stream: &tokio::net::TcpStream) -> &'static str {
+    match SockRef::from(stream).is_listener() {
+        Ok(true) => "true",
+        Ok(false) => "false",
+        Err(_) => "unavailable",
+    }
+}
+
+#[cfg(not(all(
+    unix,
+    any(
+        target_os = "aix",
+        target_os = "android",
+        target_os = "freebsd",
+        target_os = "fuchsia",
+        target_os = "linux",
+        target_os = "cygwin",
+    )
+)))]
+fn stream_kernel_state(_stream: &tokio::net::TcpStream) -> &'static str {
     "unsupported"
 }
 
@@ -242,8 +325,8 @@ where
 #[cfg(test)]
 mod loopback_tests {
     use super::{
-        DebugAcceptor, DebugListener, listener_detail, listener_kernel_state,
-        network_namespace_inode, tokio_listener_identity,
+        DebugAcceptor, DebugListener, accepted_stream_detail, listener_detail,
+        listener_kernel_state, network_namespace_inode, tokio_listener_identity,
     };
     use crate::network::tcp_socket::ConfiguredStreamAcceptor;
     use axum::Router;
@@ -376,12 +459,33 @@ mod loopback_tests {
         let detail = listener_detail(&debug_listener.inner);
         assert!(detail.contains("netns_inode="));
         assert!(detail.contains("socket_inode="));
+        assert!(detail.contains("proc_tcp_rows="));
+        assert!(detail.contains("proc_tcp_listen="));
     }
 
     #[cfg(target_os = "linux")]
     #[test]
     fn daemon_netns_identity_is_available_on_linux() {
         assert_ne!(network_namespace_inode(), "unavailable");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn accepted_stream_detail_reports_fd_and_proc_listener() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let client = TcpStream::connect(addr).await.unwrap();
+        let (server, _) = listener.accept().await.unwrap();
+
+        let detail = accepted_stream_detail(&server);
+        assert!(detail.contains("fd="));
+        assert!(detail.contains("local_addr=127.0.0.1:"));
+        assert!(detail.contains("peer_addr=127.0.0.1:"));
+        assert!(detail.contains("stream_kernel_listen=false"));
+        assert!(detail.contains("proc_tcp_rows="));
+        assert!(detail.contains("proc_tcp_listen="));
+
+        drop(client);
     }
 }
 
@@ -414,24 +518,30 @@ async fn observe_api_server_task<E: Send + 'static>(
     }
 }
 
-impl<A, I, S> axum_server::accept::Accept<I, S> for DebugAcceptor<A>
+impl<A, S> axum_server::accept::Accept<tokio::net::TcpStream, S> for DebugAcceptor<A>
 where
-    A: axum_server::accept::Accept<I, S> + Clone + Send + Sync + 'static,
+    A: axum_server::accept::Accept<tokio::net::TcpStream, S> + Clone + Send + Sync + 'static,
     A::Future: Send + 'static,
     A::Stream: Send + 'static,
     A::Service: Send + 'static,
-    I: Send + 'static,
     S: Send + 'static,
 {
     type Stream = A::Stream;
     type Service = DebugService<A::Service>;
     type Future = Pin<Box<dyn Future<Output = io::Result<(Self::Stream, Self::Service)>> + Send>>;
 
-    fn accept(&self, stream: I, service: S) -> Self::Future {
+    fn accept(&self, stream: tokio::net::TcpStream, service: S) -> Self::Future {
         let ordinal = startup_debug::accept_iteration("tls");
         startup_debug::stage(
             "api.accept.entry",
             format_args!("transport=tls ordinal={ordinal} loop_live=true"),
+        );
+        startup_debug::stage(
+            "api.accept.stream",
+            format_args!(
+                "transport=tls ordinal={ordinal} {}",
+                accepted_stream_detail(&stream)
+            ),
         );
         let future = self.inner.clone().accept(stream, service);
         Box::pin(async move {
