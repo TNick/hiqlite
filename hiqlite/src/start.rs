@@ -727,7 +727,6 @@ where
         #[cfg(feature = "backup")]
         backup_file_prefix: node_config.backup_file_prefix.to_string(),
         id: node_config.node_id,
-        #[cfg(feature = "cache")]
         nodes: node_config.nodes.clone(),
         addr_api: api_addr.clone(),
         #[cfg(feature = "sqlite")]
