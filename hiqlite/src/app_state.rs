@@ -65,7 +65,6 @@ pub(crate) struct AppState {
     #[cfg(feature = "backup")]
     pub backup_file_prefix: String,
     pub id: NodeId,
-    #[cfg(feature = "cache")]
     pub nodes: Vec<crate::Node>,
     pub addr_api: String,
     #[cfg(feature = "sqlite")]

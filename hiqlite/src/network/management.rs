@@ -3,6 +3,7 @@ use crate::app_state::{AppState, RaftType};
 use crate::network::{
     AppStateExt, Error, WireMembership, fmt_ok, fmt_ok_serde, get_payload, validate_secret,
 };
+use crate::startup_debug;
 use crate::{Node, NodeMarker, helpers};
 use axum::body;
 use axum::body::Body;
@@ -61,7 +62,7 @@ pub(crate) async fn add_learner(
         addr_api,
     };
     info!("{:?} requests to be added as {:?} Learner", node, raft_type);
-    let lock = state.raft_lock.lock().await;
+    let lock = lock_raft(&state.0, raft_type.as_str(), "add_learner").await;
     // see `leave_cluster_exec`: the check in front of the lock can be stale
     are_we_leader(&state, &raft_type).await?;
     let nid = node.id;
@@ -114,7 +115,7 @@ pub(crate) async fn become_member(
     }
     are_we_leader(&state, &raft_type).await?;
 
-    let lock = state.raft_lock.lock().await;
+    let lock = lock_raft(&state.0, raft_type.as_str(), "become_member").await;
     // see `leave_cluster_exec`: the check in front of the lock can be stale
     are_we_leader(&state, &raft_type).await?;
     let payload = get_payload::<LearnerReq>(&headers, &body)?;
@@ -240,12 +241,29 @@ pub(crate) async fn get_membership(
     headers: HeaderMap,
     Path(raft_type): Path<RaftType>,
 ) -> Result<Response, Error> {
+    startup_debug::stage(
+        "handler.membership.entry",
+        format_args!("raft={}", raft_type.as_str()),
+    );
     validate_secret(&state, &headers)?;
+    startup_debug::stage(
+        "handler.membership.authenticated",
+        format_args!("raft={}", raft_type.as_str()),
+    );
 
     // A pristine node 1 decides whether to form a new cluster from this answer, so "not
     // initialized" must only be sent when it is true: an initialized node whose Raft has not
     // been started yet answers differently.
-    if !helpers::is_raft_initialized(&state, &raft_type).await? {
+    startup_debug::stage(
+        "handler.membership.is_initialized.entry",
+        format_args!("raft={}", raft_type.as_str()),
+    );
+    let initialized = helpers::is_raft_initialized(&state, &raft_type).await?;
+    startup_debug::stage(
+        "handler.membership.is_initialized.exit",
+        format_args!("raft={} result={initialized}", raft_type.as_str()),
+    );
+    if !initialized {
         return Err(Error::RaftNotInitialized);
     }
     if helpers::is_raft_stopped(&state, &raft_type) {
@@ -254,12 +272,24 @@ pub(crate) async fn get_membership(
         ));
     }
 
-    let mut members = helpers::get_raft_view(&state, &raft_type)?.membership;
+    startup_debug::stage(
+        "handler.membership.view.entry",
+        format_args!("raft={}", raft_type.as_str()),
+    );
+    let mut members = helpers::get_raft_view_off_runtime(state.0.clone(), raft_type.clone())
+        .await?
+        .membership;
+    startup_debug::stage(
+        "handler.membership.view.exit",
+        format_args!("raft={}", raft_type.as_str()),
+    );
 
     // it is possible to end up in a race condition on rolling releases
     if members.nodes().count() == 0 {
         time::sleep(Duration::from_millis(1000)).await;
-        members = helpers::get_raft_view(&state, &raft_type)?.membership;
+        members = helpers::get_raft_view_off_runtime(state.0.clone(), raft_type.clone())
+            .await?
+            .membership;
         debug!("Membership after 1000ms timeout: {:?}", members);
 
         // if we still have no members, return an error
@@ -268,7 +298,12 @@ pub(crate) async fn get_membership(
         ));
     }
 
-    fmt_ok_serde(&headers, members.membership())
+    let response = fmt_ok_serde(&headers, members.membership());
+    startup_debug::stage(
+        "handler.membership.exit",
+        format_args!("raft={} result=ok", raft_type.as_str()),
+    );
+    response
 }
 
 /// Changes specified learners to members, or remove members.
@@ -292,7 +327,7 @@ pub(crate) async fn post_membership(
 
     // Take the shared raft_lock like the other membership endpoints so this full-set change
     // cannot race with join/leave flows that poll for their commit.
-    let _lock = state.raft_lock.lock().await;
+    let _lock = lock_raft(&state.0, raft_type.as_str(), "post_membership").await;
     // see `leave_cluster_exec`: the check in front of the lock can be stale
     are_we_leader(&state, &raft_type).await?;
     let membership = helpers::get_raft_view(&state, &raft_type)?.membership;
@@ -369,7 +404,7 @@ pub async fn leave_cluster_exec(
         return Err(leader_self_demotion_refused(state.id));
     }
 
-    let lock = state.raft_lock.lock().await;
+    let lock = lock_raft(state, raft_type.as_str(), "leave_cluster").await;
     // The check in front of the lock can be stale: a concurrent change that held the lock may
     // have removed us from the voters, or moved the leadership, while we waited.
     are_we_leader(state, raft_type).await?;
@@ -839,7 +874,7 @@ pub(crate) async fn local_promote(
 ) -> Result<MembersState, Error> {
     require_we_lead_all_groups(state).await?;
 
-    let lock = state.raft_lock.lock().await;
+    let lock = lock_raft(state, "all", "local_promote").await;
     // see `leave_cluster_exec`: the check in front of the lock can be stale
     require_we_lead_all_groups(state).await?;
 
@@ -916,7 +951,7 @@ pub(crate) async fn local_demote(
         return Err(leader_self_demotion_refused(state.id));
     }
 
-    let lock = state.raft_lock.lock().await;
+    let lock = lock_raft(state, "all", "local_demote").await;
     // see `leave_cluster_exec`: the check in front of the lock can be stale
     require_we_lead_all_groups(state).await?;
 
@@ -1134,6 +1169,42 @@ pub(crate) async fn post_transfer_leader(
 /// `SECURITY_ANALYSIS_PLAN.md`, L4). 40 s exceeds the ~30 s HTTP client timeout, so API callers
 /// get their own timeout first; for shutdown paths it acts as a loud backstop.
 const MEMBERSHIP_COMMIT_TIMEOUT: Duration = Duration::from_secs(40);
+
+struct RaftLockGuard<'a> {
+    _guard: tokio::sync::MutexGuard<'a, ()>,
+    operation: &'static str,
+    raft: String,
+}
+
+impl Drop for RaftLockGuard<'_> {
+    fn drop(&mut self) {
+        startup_debug::stage(
+            "handler.raft_lock.release",
+            format_args!("op={} raft={}", self.operation, self.raft),
+        );
+    }
+}
+
+async fn lock_raft<'a>(
+    state: &'a Arc<AppState>,
+    raft: &str,
+    operation: &'static str,
+) -> RaftLockGuard<'a> {
+    startup_debug::stage(
+        "handler.raft_lock.acquire.entry",
+        format_args!("op={operation} raft={raft}"),
+    );
+    let guard = state.raft_lock.lock().await;
+    startup_debug::stage(
+        "handler.raft_lock.acquire.exit",
+        format_args!("op={operation} raft={raft}"),
+    );
+    RaftLockGuard {
+        _guard: guard,
+        operation,
+        raft: raft.to_owned(),
+    }
+}
 
 /// Poll metrics until `is_done` reports the membership change as committed.
 ///

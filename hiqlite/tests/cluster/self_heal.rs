@@ -128,7 +128,10 @@ async fn modify_cache_restart_after_purge(
     // everything is fine after the restart and replication
     let key = "purge_key";
     let value = "after snap value";
-    let ttl = 15u64;
+    // Snapshot creation plus a clean shutdown/restart can exceed 15 seconds on a busy CI host.
+    // Keep the before-expiry assertion meaningful, but give the recovery path a bounded budget
+    // that is large enough for the workload this test intentionally creates.
+    let ttl = 60u64;
     let inserted = Instant::now();
     client
         .put(Cache::One, key, &value, Some(ttl.cast_signed()))

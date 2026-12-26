@@ -161,6 +161,7 @@ mod node_marker;
 pub use node_marker::{NodeMarker, NodeMarkers};
 #[cfg(any(feature = "sqlite", feature = "cache"))]
 mod start;
+mod startup_debug;
 #[cfg(any(feature = "sqlite", feature = "cache"))]
 mod store;
 
