@@ -72,16 +72,11 @@ pub async fn start_proxy(config: Config) -> Result<(), Error> {
     let listener = create_listening_socket(addr).await.map_err(|err| {
         Error::Config(format!("Cannot bind listen address '{addr_str}': {err:?}").into())
     })?;
-    let std_listener = listener
-        .into_std()
-        .expect("Converting a fresh, idle TCP listener to std should not fail");
 
     if let Some(config) = &config.tls_config {
         let tls_config = config.server_config(&addr_str).await;
 
-        axum_server::from_tcp(std_listener)
-            // errors when the socket is blocking
-            .expect("properly configured TCP listener")
+        axum_server::Server::from_listener(listener)
             .acceptor(
                 axum_server::tls_rustls::RustlsAcceptor::new(tls_config)
                     .acceptor(ConfiguredStreamAcceptor),
@@ -90,9 +85,7 @@ pub async fn start_proxy(config: Config) -> Result<(), Error> {
             .await
             .unwrap();
     } else {
-        axum_server::from_tcp(std_listener)
-            // errors when the socket is blocking
-            .expect("properly configured TCP listener")
+        axum_server::Server::from_listener(listener)
             .acceptor(ConfiguredStreamAcceptor)
             .serve(router.into_make_service())
             .await

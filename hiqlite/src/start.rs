@@ -659,21 +659,15 @@ where
                 )
             })?;
         startup_debug::stage("raft_rpc.bind.success", format_args!("addr={rpc_addr}"));
-        let std_listener = listener
-            .into_std()
-            .expect("Converting a fresh, idle TCP listener to std should not fail");
 
         let config = config.server_config(&node_config.listen_addr_raft).await;
         let handle = axum_server::Handle::<std::net::SocketAddr>::new();
         let h_shutdown = handle.clone();
         task::spawn(Box::pin(async move {
             let _alive = raft_server_alive;
-            let listener = std_listener;
             let acceptor = axum_server::tls_rustls::RustlsAcceptor::new(config)
                 .acceptor(ConfiguredStreamAcceptor);
-            axum_server::from_tcp(listener)
-                // errors when the socket is blocking
-                .expect("properly configured TCP listener")
+            axum_server::Server::from_listener(listener)
                 .acceptor(acceptor)
                 .handle(handle)
                 .serve(router_internal.into_make_service())
