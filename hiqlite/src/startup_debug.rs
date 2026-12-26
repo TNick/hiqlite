@@ -166,8 +166,8 @@ mod tests {
             "[hiqlite startup] stage=api.listener.accept.wake transport=tls fd=7 local_addr=127.0.0.1:443 kernel_listen=true outcome=accepted state=open owner=accept_loop"
         );
         let handoff = record(
-            "api.listener.fd.handoff",
-            "transport=tls fd=7 local_addr=127.0.0.1:443 owner=api_server stage=from_std",
+            "api.listener.owner",
+            "transport=tls fd=7 local_addr=127.0.0.1:443 kernel_listen=true owner=DebugListener stage=direct_tokio",
         );
         assert!(handoff.contains("fd=7 local_addr=127.0.0.1:443"));
         for forbidden in ["token", "password", "secret", "pem", "private_key"] {

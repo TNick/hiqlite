@@ -47,14 +47,6 @@ struct DebugListener {
     transport: &'static str,
 }
 
-fn std_listener_identity(listener: &std::net::TcpListener) -> (String, String) {
-    let fd = listener_fd(listener);
-    let local_addr = listener
-        .local_addr()
-        .map_or_else(|_| "unavailable".to_string(), |addr| addr.to_string());
-    (fd, local_addr)
-}
-
 fn tokio_listener_identity(listener: &tokio::net::TcpListener) -> (String, String) {
     let fd = listener_fd(listener);
     let local_addr = listener
@@ -225,7 +217,7 @@ where
 
 #[cfg(test)]
 mod loopback_tests {
-    use super::{DebugAcceptor, listener_kernel_state};
+    use super::{DebugAcceptor, DebugListener, listener_kernel_state, tokio_listener_identity};
     use crate::network::tcp_socket::ConfiguredStreamAcceptor;
     use axum::Router;
     use axum::routing::get;
@@ -330,6 +322,30 @@ mod loopback_tests {
     async fn kernel_listener_state_reports_a_real_listening_socket() {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         assert_eq!(listener_kernel_state(&listener), "true");
+    }
+
+    #[cfg(all(
+        unix,
+        any(
+            target_os = "aix",
+            target_os = "android",
+            target_os = "freebsd",
+            target_os = "fuchsia",
+            target_os = "linux",
+            target_os = "cygwin",
+        )
+    ))]
+    #[tokio::test]
+    async fn direct_debug_listener_keeps_fd_and_kernel_identity() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let identity = tokio_listener_identity(&listener);
+        let debug_listener = DebugListener {
+            inner: listener,
+            transport: "test",
+        };
+
+        assert_eq!(tokio_listener_identity(&debug_listener.inner), identity);
+        assert_eq!(listener_kernel_state(&debug_listener.inner), "true");
     }
 }
 
@@ -784,16 +800,13 @@ where
                 )
             })?;
         startup_debug::stage("api.bind.success", format_args!("addr={api_addr}"));
-        let (tokio_fd, tokio_local_addr) = tokio_listener_identity(&listener);
         startup_debug::stage(
-            "api.listener.fd.handoff",
+            "api.listener.owner",
             format_args!(
-                "transport=tls fd={tokio_fd} local_addr={tokio_local_addr} owner=api_server stage=into_std"
+                "transport=tls {} owner=api_server stage=spawn",
+                listener_detail(&listener)
             ),
         );
-        let std_listener = listener
-            .into_std()
-            .expect("Converting a fresh, idle TCP listener to std should not fail");
 
         let config = config.server_config(&node_config.listen_addr_api).await;
         let handle = axum_server::Handle::<DebugAddress>::new();
@@ -801,29 +814,19 @@ where
         let h_shutdown = handle.clone();
         let api_task = task::spawn(Box::pin(async move {
             let _alive = api_server_alive;
-            let listener = std_listener;
             let acceptor = axum_server::tls_rustls::RustlsAcceptor::new(config)
                 .acceptor(ConfiguredStreamAcceptor);
             let acceptor = DebugAcceptor { inner: acceptor };
             startup_debug::stage("api.accept.loop.entry", "transport=tls");
-            let (handoff_fd, handoff_local_addr) = std_listener_identity(&listener);
-            startup_debug::stage(
-                "api.listener.fd.handoff",
-                format_args!(
-                    "transport=tls fd={handoff_fd} local_addr={handoff_local_addr} owner=api_server stage=from_std"
-                ),
-            );
-            let tokio_listener = tokio::net::TcpListener::from_std(listener)
-                .expect("properly configured TCP listener");
             startup_debug::stage(
                 "api.listener.open",
                 format_args!(
-                    "transport=tls {} state=open owner=DebugListener stage=from_std",
-                    listener_detail(&tokio_listener)
+                    "transport=tls {} state=open owner=DebugListener stage=direct_tokio",
+                    listener_detail(&listener)
                 ),
             );
             let result = axum_server::Server::from_listener(DebugListener {
-                inner: tokio_listener,
+                inner: listener,
                 transport: "tls",
             })
             .acceptor(acceptor)
