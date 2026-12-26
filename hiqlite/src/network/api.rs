@@ -701,6 +701,7 @@ pub async fn stream(
     Path(raft_type): Path<RaftType>,
     ws: upgrade::IncomingUpgrade,
 ) -> Result<impl IntoResponse, Error> {
+    ensure_external_stream_membership(&state, &raft_type)?;
     let (response, socket) = ws.upgrade()?;
     debug!("New Raft Stream for {:?}", raft_type);
 
@@ -734,6 +735,29 @@ pub async fn stream(
     });
 
     Ok(response)
+}
+
+fn ensure_external_stream_membership(
+    state: &AppStateExt,
+    raft_type: &RaftType,
+) -> Result<(), Error> {
+    if state.nodes.len() <= 1 {
+        return Ok(());
+    }
+
+    match raft_type {
+        #[cfg(feature = "sqlite")]
+        RaftType::Sqlite => {
+            let view = get_raft_view(state, raft_type)?;
+            ensure_full_voter_membership(state, &view.membership, "sqlite")
+        }
+        #[cfg(feature = "cache")]
+        RaftType::Cache => {
+            let view = get_raft_view(state, raft_type)?;
+            ensure_full_voter_membership(state, &view.membership, "cache")
+        }
+        RaftType::Unknown => Ok(()),
+    }
 }
 
 #[derive(Debug, Serialize, Deserialize, Encode, Decode)]
